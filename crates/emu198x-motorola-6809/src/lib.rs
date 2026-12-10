@@ -1,9 +1,9 @@
 //! Motorola MC6809 CPU foundation.
 //!
-//! This crate starts with the external bus-facing state needed by Dragon/CoCo
-//! machine wiring. Instruction execution will grow behind this boundary; the
-//! public pin/register shape is deliberately small and serializable so machine
-//! snapshots can use it directly.
+//! This crate holds the external bus-facing state needed by Dragon/CoCo
+//! machine wiring and the instruction execution behind it, driven by
+//! [`Mc6809::tick`]. The public pin/register shape is deliberately small and
+//! serializable so machine snapshots can use it directly.
 
 pub mod registers;
 
