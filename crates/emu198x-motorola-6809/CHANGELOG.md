@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2](https://github.com/emu198x/motorola-6809/compare/emu198x-motorola-6809-v0.1.1...emu198x-motorola-6809-v0.1.2) - 2027-01-01
+
+### Fixed
+
+- run undocumented opcodes as a real 6809 does
+- stack registers on the documented cycles of SWI, SWI2 and SWI3
+- run the undocumented memory forms of NEG and LSR
+- put memory reads and writes on their documented bus cycles
+
 ## [0.1.1] - 2026-12-02
 
 ### Changed
