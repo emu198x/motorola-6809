@@ -159,12 +159,23 @@ enum CpuState {
     /// JSR's discarded read of the subroutine's first byte.
     JsrReadTarget(u16),
     JsrIdle(u16),
+    /// Opcode 18's read of the byte that masks its new flags.
+    X18ReadMask,
+    /// The discarded high byte of a 16-bit store immediate.
+    ReadStoreImm16Hi {
+        reg: WordReg,
+        prefixed: bool,
+    },
+    /// HCF's test mode: the address counts up until reset.
+    HaltAndCatchFire,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 enum CcOp {
     And,
     Or,
+    /// Opcode 38: ANDCC with an extra idle cycle.
+    SlowAnd,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -181,6 +192,10 @@ enum Imm8Op {
     Cmpb,
     AluA(Alu8Op),
     AluB(Alu8Op),
+    /// Opcodes 87 and C7, which store nothing but set flags.
+    Store {
+        prefixed: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -248,6 +263,10 @@ enum Alu8Op {
 enum Alu16Op {
     Add,
     Sub,
+    /// XADDD: set ADDD's flags and discard the sum.
+    TestAddD,
+    /// XADDU: as XADDD, but add to U with its high byte forced to FF.
+    TestAddU,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -263,6 +282,10 @@ enum Rmw8Op {
     Inc,
     Tst,
     Clr,
+    /// NEG with carry clear, COM with carry set.
+    Xnc,
+    /// DEC that also sets carry unless the operand was zero.
+    Xdec,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -360,6 +383,10 @@ enum Vector {
     Irq,
     Swi,
     Nmi,
+    /// Opcode 3E, through the reset vector.
+    Xres,
+    /// Opcode 11 3E, through the FIRQ vector.
+    Xfirq,
 }
 
 impl Vector {
@@ -367,10 +394,11 @@ impl Vector {
         match self {
             Self::Swi3 => 0xFFF2,
             Self::Swi2 => 0xFFF4,
-            Self::Firq => 0xFFF6,
+            Self::Firq | Self::Xfirq => 0xFFF6,
             Self::Irq => 0xFFF8,
             Self::Swi => 0xFFFA,
             Self::Nmi => 0xFFFC,
+            Self::Xres => 0xFFFE,
         }
     }
 }
@@ -431,6 +459,10 @@ enum StackWork {
         hi: u8,
         post_cycles: u8,
     },
+    /// The flags this instruction leaves behind for a store immediate that
+    /// directly follows it. Nothing is on the stack between instructions, so
+    /// the slot is free; a field of its own would break every older save.
+    StoreImmediateFlags(u8),
 }
 
 /// Decoded MC6809E bus-state pins.
@@ -820,579 +852,11 @@ impl Mc6809 {
                 let opcode = self.data_in;
                 self.regs.pc = self.regs.pc.wrapping_add(1);
                 self.sync = false;
-                match opcode {
-                    // The low opcode bit is ignored in NEG (00/01) and LSR
-                    // (04/05), in every addressing mode.
-                    0x00 | 0x01 => self.read_next(CpuState::ReadDirectRmwOperand(Rmw8Op::Neg)),
-                    0x03 => self.read_next(CpuState::ReadDirectRmwOperand(Rmw8Op::Com)),
-                    0x04 | 0x05 => self.read_next(CpuState::ReadDirectRmwOperand(Rmw8Op::Lsr)),
-                    0x06 => self.read_next(CpuState::ReadDirectRmwOperand(Rmw8Op::Ror)),
-                    0x07 => self.read_next(CpuState::ReadDirectRmwOperand(Rmw8Op::Asr)),
-                    0x08 => self.read_next(CpuState::ReadDirectRmwOperand(Rmw8Op::Asl)),
-                    0x09 => self.read_next(CpuState::ReadDirectRmwOperand(Rmw8Op::Rol)),
-                    0x0A => self.read_next(CpuState::ReadDirectRmwOperand(Rmw8Op::Dec)),
-                    0x0C => self.read_next(CpuState::ReadDirectRmwOperand(Rmw8Op::Inc)),
-                    0x0D => self.read_next(CpuState::ReadDirectRmwOperand(Rmw8Op::Tst)),
-                    0x0E => self.read_next(CpuState::ReadDirectJmpOperand),
-                    0x0F => self.read_next(CpuState::ReadDirectRmwOperand(Rmw8Op::Clr)),
-                    0x10 => self.read_next(CpuState::Prefix10),
-                    0x11 => self.read_next(CpuState::Prefix11),
-                    0x12 | 0x1B => {
-                        // NOP discards a read of the next program byte.
-                        // 1B is the hardware-observed undocumented alias.
-                        self.read_next(CpuState::NopInternal);
-                    }
-                    0x13 => self.start_wait_for_interrupt_internal_cycles(3, false),
-                    0x16 => {
-                        self.read_next(CpuState::ReadRel16Hi(Rel16Op::Branch(
-                            BranchCondition::Always,
-                        )));
-                    }
-                    0x17 => self.read_next(CpuState::ReadRel16Hi(Rel16Op::Lbsr)),
-                    0x19 => {
-                        self.daa();
-                        self.read_next(CpuState::Internal { remaining: 1 });
-                    }
-                    0x1A => self.read_next(CpuState::ReadCcImm(CcOp::Or)),
-                    0x1C => self.read_next(CpuState::ReadCcImm(CcOp::And)),
-                    0x1D => {
-                        self.sex();
-                        self.read_next(CpuState::Internal { remaining: 1 });
-                    }
-                    0x1E => self.read_next(CpuState::ReadTransferPostbyte(TransferOp::Exg)),
-                    0x1F => self.read_next(CpuState::ReadTransferPostbyte(TransferOp::Tfr)),
-                    0x20 => {
-                        self.read_next(CpuState::ReadRel8(Rel8Op::Branch(BranchCondition::Always)))
-                    }
-                    0x21 => {
-                        self.read_next(CpuState::ReadRel8(Rel8Op::Branch(BranchCondition::Never)))
-                    }
-                    0x22 => {
-                        self.read_next(CpuState::ReadRel8(Rel8Op::Branch(BranchCondition::Hi)));
-                    }
-                    0x23 => {
-                        self.read_next(CpuState::ReadRel8(Rel8Op::Branch(BranchCondition::Ls)));
-                    }
-                    0x24 => {
-                        self.read_next(CpuState::ReadRel8(Rel8Op::Branch(BranchCondition::Cc)));
-                    }
-                    0x25 => {
-                        self.read_next(CpuState::ReadRel8(Rel8Op::Branch(BranchCondition::Cs)));
-                    }
-                    0x26 => {
-                        self.read_next(CpuState::ReadRel8(Rel8Op::Branch(BranchCondition::Ne)));
-                    }
-                    0x27 => {
-                        self.read_next(CpuState::ReadRel8(Rel8Op::Branch(BranchCondition::Eq)));
-                    }
-                    0x28 => {
-                        self.read_next(CpuState::ReadRel8(Rel8Op::Branch(BranchCondition::Vc)));
-                    }
-                    0x29 => {
-                        self.read_next(CpuState::ReadRel8(Rel8Op::Branch(BranchCondition::Vs)));
-                    }
-                    0x2A => {
-                        self.read_next(CpuState::ReadRel8(Rel8Op::Branch(BranchCondition::Pl)));
-                    }
-                    0x2B => {
-                        self.read_next(CpuState::ReadRel8(Rel8Op::Branch(BranchCondition::Mi)));
-                    }
-                    0x2C => {
-                        self.read_next(CpuState::ReadRel8(Rel8Op::Branch(BranchCondition::Ge)));
-                    }
-                    0x2D => {
-                        self.read_next(CpuState::ReadRel8(Rel8Op::Branch(BranchCondition::Lt)));
-                    }
-                    0x2E => {
-                        self.read_next(CpuState::ReadRel8(Rel8Op::Branch(BranchCondition::Gt)));
-                    }
-                    0x2F => {
-                        self.read_next(CpuState::ReadRel8(Rel8Op::Branch(BranchCondition::Le)));
-                    }
-                    0x30 => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Lea(Reg16::X))),
-                    0x31 => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Lea(Reg16::Y))),
-                    0x32 => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Lea(Reg16::S))),
-                    0x33 => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Lea(Reg16::U))),
-                    0x34 => self.read_next(CpuState::ReadStackPostbyte(StackOp::PushS)),
-                    0x35 => self.read_next(CpuState::ReadStackPostbyte(StackOp::PullS)),
-                    0x36 => self.read_next(CpuState::ReadStackPostbyte(StackOp::PushU)),
-                    0x37 => self.read_next(CpuState::ReadStackPostbyte(StackOp::PullU)),
-                    0x3B => {
-                        self.state = CpuState::RtiReadCc;
-                        self.addr = self.regs.s;
-                        self.rw = true;
-                        self.sync = false;
-                    }
-                    0x3C => self.read_next(CpuState::ReadCwaiMask),
-                    0x39 => self.prepare_pull_word(Pull16Op::Pc),
-                    0x3A => {
-                        self.abx();
-                        self.read_next(CpuState::Internal { remaining: 2 });
-                    }
-                    0x3D => {
-                        self.mul();
-                        self.read_next(CpuState::Internal { remaining: 10 });
-                    }
-                    0x3F => self.start_software_interrupt(Vector::Swi),
-                    0x40 | 0x41 => {
-                        self.regs.a = self.rmw8(Rmw8Op::Neg, self.regs.a).unwrap_or(self.regs.a);
-                        self.read_next(CpuState::Internal { remaining: 1 });
-                    }
-                    0x42 => {
-                        let op = if self.regs.flag(FLAG_C) {
-                            Rmw8Op::Com
-                        } else {
-                            Rmw8Op::Neg
-                        };
-                        self.regs.a = self.rmw8(op, self.regs.a).unwrap_or(self.regs.a);
-                        self.read_next(CpuState::Internal { remaining: 1 });
-                    }
-                    0x43 => {
-                        self.regs.a = self.rmw8(Rmw8Op::Com, self.regs.a).unwrap_or(self.regs.a);
-                        self.read_next(CpuState::Internal { remaining: 1 });
-                    }
-                    0x44 | 0x45 => {
-                        self.regs.a = self.rmw8(Rmw8Op::Lsr, self.regs.a).unwrap_or(self.regs.a);
-                        self.read_next(CpuState::Internal { remaining: 1 });
-                    }
-                    0x46 => {
-                        self.regs.a = self.rmw8(Rmw8Op::Ror, self.regs.a).unwrap_or(self.regs.a);
-                        self.read_next(CpuState::Internal { remaining: 1 });
-                    }
-                    0x47 => {
-                        self.regs.a = self.rmw8(Rmw8Op::Asr, self.regs.a).unwrap_or(self.regs.a);
-                        self.read_next(CpuState::Internal { remaining: 1 });
-                    }
-                    0x48 => {
-                        self.regs.a = self.rmw8(Rmw8Op::Asl, self.regs.a).unwrap_or(self.regs.a);
-                        self.read_next(CpuState::Internal { remaining: 1 });
-                    }
-                    0x49 => {
-                        self.regs.a = self.rmw8(Rmw8Op::Rol, self.regs.a).unwrap_or(self.regs.a);
-                        self.read_next(CpuState::Internal { remaining: 1 });
-                    }
-                    0x4A => {
-                        self.regs.a = self.rmw8(Rmw8Op::Dec, self.regs.a).unwrap_or(self.regs.a);
-                        self.read_next(CpuState::Internal { remaining: 1 });
-                    }
-                    0x4B => {
-                        let value = self.regs.a;
-                        self.regs.a = self.rmw8(Rmw8Op::Dec, value).unwrap_or(value);
-                        self.regs.set_flag(FLAG_C, value != 0);
-                        self.read_next(CpuState::Internal { remaining: 1 });
-                    }
-                    0x4C => {
-                        self.regs.a = self.rmw8(Rmw8Op::Inc, self.regs.a).unwrap_or(self.regs.a);
-                        self.read_next(CpuState::Internal { remaining: 1 });
-                    }
-                    0x4D => {
-                        self.rmw8(Rmw8Op::Tst, self.regs.a);
-                        self.start_internal_cycles(1);
-                    }
-                    0x4E => {
-                        let carry = self.regs.flag(FLAG_C);
-                        self.clear_a();
-                        self.regs.set_flag(FLAG_C, carry);
-                        self.read_next(CpuState::ClrAInternal);
-                    }
-                    0x4F => {
-                        self.clear_a();
-                        self.read_next(CpuState::ClrAInternal);
-                    }
-                    0x50 | 0x51 => {
-                        self.regs.b = self.rmw8(Rmw8Op::Neg, self.regs.b).unwrap_or(self.regs.b);
-                        self.read_next(CpuState::Internal { remaining: 1 });
-                    }
-                    0x52 => {
-                        let op = if self.regs.flag(FLAG_C) {
-                            Rmw8Op::Com
-                        } else {
-                            Rmw8Op::Neg
-                        };
-                        self.regs.b = self.rmw8(op, self.regs.b).unwrap_or(self.regs.b);
-                        self.read_next(CpuState::Internal { remaining: 1 });
-                    }
-                    0x53 => {
-                        self.regs.b = self.rmw8(Rmw8Op::Com, self.regs.b).unwrap_or(self.regs.b);
-                        self.read_next(CpuState::Internal { remaining: 1 });
-                    }
-                    0x54 | 0x55 => {
-                        self.regs.b = self.rmw8(Rmw8Op::Lsr, self.regs.b).unwrap_or(self.regs.b);
-                        self.read_next(CpuState::Internal { remaining: 1 });
-                    }
-                    0x56 => {
-                        self.regs.b = self.rmw8(Rmw8Op::Ror, self.regs.b).unwrap_or(self.regs.b);
-                        self.read_next(CpuState::Internal { remaining: 1 });
-                    }
-                    0x57 => {
-                        self.regs.b = self.rmw8(Rmw8Op::Asr, self.regs.b).unwrap_or(self.regs.b);
-                        self.read_next(CpuState::Internal { remaining: 1 });
-                    }
-                    0x58 => {
-                        self.regs.b = self.rmw8(Rmw8Op::Asl, self.regs.b).unwrap_or(self.regs.b);
-                        self.read_next(CpuState::Internal { remaining: 1 });
-                    }
-                    0x59 => {
-                        self.regs.b = self.rmw8(Rmw8Op::Rol, self.regs.b).unwrap_or(self.regs.b);
-                        self.read_next(CpuState::Internal { remaining: 1 });
-                    }
-                    0x5A => {
-                        self.regs.b = self.rmw8(Rmw8Op::Dec, self.regs.b).unwrap_or(self.regs.b);
-                        self.read_next(CpuState::Internal { remaining: 1 });
-                    }
-                    0x5B => {
-                        let value = self.regs.b;
-                        self.regs.b = self.rmw8(Rmw8Op::Dec, value).unwrap_or(value);
-                        self.regs.set_flag(FLAG_C, value != 0);
-                        self.read_next(CpuState::Internal { remaining: 1 });
-                    }
-                    0x5C => {
-                        self.regs.b = self.rmw8(Rmw8Op::Inc, self.regs.b).unwrap_or(self.regs.b);
-                        self.read_next(CpuState::Internal { remaining: 1 });
-                    }
-                    0x5D => {
-                        self.rmw8(Rmw8Op::Tst, self.regs.b);
-                        self.start_internal_cycles(1);
-                    }
-                    0x5E => {
-                        let carry = self.regs.flag(FLAG_C);
-                        self.clear_b();
-                        self.regs.set_flag(FLAG_C, carry);
-                        self.read_next(CpuState::ClrBInternal);
-                    }
-                    0x5F => {
-                        self.clear_b();
-                        self.read_next(CpuState::ClrBInternal);
-                    }
-                    0x60 | 0x61 => {
-                        self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Rmw(Rmw8Op::Neg)))
-                    }
-                    0x63 => {
-                        self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Rmw(Rmw8Op::Com)))
-                    }
-                    0x64 | 0x65 => {
-                        self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Rmw(Rmw8Op::Lsr)))
-                    }
-                    0x66 => {
-                        self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Rmw(Rmw8Op::Ror)))
-                    }
-                    0x67 => {
-                        self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Rmw(Rmw8Op::Asr)))
-                    }
-                    0x68 => {
-                        self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Rmw(Rmw8Op::Asl)))
-                    }
-                    0x69 => {
-                        self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Rmw(Rmw8Op::Rol)))
-                    }
-                    0x6A => {
-                        self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Rmw(Rmw8Op::Dec)))
-                    }
-                    0x6C => {
-                        self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Rmw(Rmw8Op::Inc)))
-                    }
-                    0x6D => {
-                        self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Rmw(Rmw8Op::Tst)))
-                    }
-                    0x6E => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Jmp)),
-                    0x6F => {
-                        self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Rmw(Rmw8Op::Clr)))
-                    }
-                    0x70 | 0x71 => {
-                        self.read_next(CpuState::ReadExtendedHi(ExtOp::Rmw(Rmw8Op::Neg)))
-                    }
-                    0x73 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Rmw(Rmw8Op::Com))),
-                    0x74 | 0x75 => {
-                        self.read_next(CpuState::ReadExtendedHi(ExtOp::Rmw(Rmw8Op::Lsr)))
-                    }
-                    0x76 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Rmw(Rmw8Op::Ror))),
-                    0x77 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Rmw(Rmw8Op::Asr))),
-                    0x78 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Rmw(Rmw8Op::Asl))),
-                    0x79 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Rmw(Rmw8Op::Rol))),
-                    0x7A => self.read_next(CpuState::ReadExtendedHi(ExtOp::Rmw(Rmw8Op::Dec))),
-                    0x7C => self.read_next(CpuState::ReadExtendedHi(ExtOp::Rmw(Rmw8Op::Inc))),
-                    0x7D => self.read_next(CpuState::ReadExtendedHi(ExtOp::Rmw(Rmw8Op::Tst))),
-                    0x7E => self.read_next(CpuState::ReadExtendedHi(ExtOp::Jmp)),
-                    0x7F => self.read_next(CpuState::ReadExtendedHi(ExtOp::Rmw(Rmw8Op::Clr))),
-                    0x80 => self.read_next(CpuState::ReadImm8(Imm8Op::AluA(Alu8Op::Sub))),
-                    0x81 => self.read_next(CpuState::ReadImm8(Imm8Op::Cmpa)),
-                    0x82 => self.read_next(CpuState::ReadImm8(Imm8Op::AluA(Alu8Op::SubCarry))),
-                    0x83 => self.read_next(CpuState::ReadImm16Hi(Imm16Op::AluD(Alu16Op::Sub))),
-                    0x84 => self.read_next(CpuState::ReadImm8(Imm8Op::AluA(Alu8Op::And))),
-                    0x85 => self.read_next(CpuState::ReadImm8(Imm8Op::AluA(Alu8Op::Bit))),
-                    0x86 => self.read_next(CpuState::ReadImm8(Imm8Op::Lda)),
-                    0x88 => self.read_next(CpuState::ReadImm8(Imm8Op::AluA(Alu8Op::Eor))),
-                    0x89 => self.read_next(CpuState::ReadImm8(Imm8Op::AluA(Alu8Op::AddCarry))),
-                    0x8A => self.read_next(CpuState::ReadImm8(Imm8Op::AluA(Alu8Op::Or))),
-                    0x8B => self.read_next(CpuState::ReadImm8(Imm8Op::AluA(Alu8Op::Add))),
-                    0x8D => self.read_next(CpuState::ReadRel8(Rel8Op::Bsr)),
-                    0x8C => {
-                        self.read_next(CpuState::ReadImm16Hi(Imm16Op::Compare(WordReg::X)));
-                    }
-                    0x8E => self.read_next(CpuState::ReadImm16Hi(Imm16Op::Load(WordReg::X))),
-                    0x90 => self.read_next(CpuState::ReadDirectOperand(Mem8Op::AluA(Alu8Op::Sub))),
-                    0x91 => self.read_next(CpuState::ReadDirectOperand(Mem8Op::Cmpa)),
-                    0x92 => {
-                        self.read_next(CpuState::ReadDirectOperand(Mem8Op::AluA(Alu8Op::SubCarry)));
-                    }
-                    0x93 => {
-                        self.read_next(CpuState::ReadDirectOperand16(Mem16Op::AluD(Alu16Op::Sub)))
-                    }
-                    0x94 => self.read_next(CpuState::ReadDirectOperand(Mem8Op::AluA(Alu8Op::And))),
-                    0x95 => self.read_next(CpuState::ReadDirectOperand(Mem8Op::AluA(Alu8Op::Bit))),
-                    0x96 => self.read_next(CpuState::ReadDirectOperand(Mem8Op::Lda)),
-                    0x97 => self.read_next(CpuState::WriteDirectOperand(Store8Op::Sta)),
-                    0x98 => self.read_next(CpuState::ReadDirectOperand(Mem8Op::AluA(Alu8Op::Eor))),
-                    0x99 => {
-                        self.read_next(CpuState::ReadDirectOperand(Mem8Op::AluA(Alu8Op::AddCarry)));
-                    }
-                    0x9A => self.read_next(CpuState::ReadDirectOperand(Mem8Op::AluA(Alu8Op::Or))),
-                    0x9B => self.read_next(CpuState::ReadDirectOperand(Mem8Op::AluA(Alu8Op::Add))),
-                    0x9C => {
-                        self.read_next(CpuState::ReadDirectOperand16(Mem16Op::Compare(WordReg::X)))
-                    }
-                    0x9D => self.read_next(CpuState::ReadDirectJsrOperand),
-                    0x9E => {
-                        self.read_next(CpuState::ReadDirectOperand16(Mem16Op::Load(WordReg::X)));
-                    }
-                    0x9F => {
-                        self.read_next(CpuState::WriteDirectOperand16(Store16Op::Store(
-                            WordReg::X,
-                        )));
-                    }
-                    0xA0 => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Load(
-                        Mem8Op::AluA(Alu8Op::Sub),
-                    ))),
-                    0xA1 => {
-                        self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Load(
-                            Mem8Op::Cmpa,
-                        )));
-                    }
-                    0xA2 => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Load(
-                        Mem8Op::AluA(Alu8Op::SubCarry),
-                    ))),
-                    0xA3 => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Load16(
-                        Mem16Op::AluD(Alu16Op::Sub),
-                    ))),
-                    0xA4 => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Load(
-                        Mem8Op::AluA(Alu8Op::And),
-                    ))),
-                    0xA5 => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Load(
-                        Mem8Op::AluA(Alu8Op::Bit),
-                    ))),
-                    0xA6 => {
-                        self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Load(Mem8Op::Lda)));
-                    }
-                    0xA7 => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Store(
-                        Store8Op::Sta,
-                    ))),
-                    0xA8 => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Load(
-                        Mem8Op::AluA(Alu8Op::Eor),
-                    ))),
-                    0xA9 => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Load(
-                        Mem8Op::AluA(Alu8Op::AddCarry),
-                    ))),
-                    0xAA => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Load(
-                        Mem8Op::AluA(Alu8Op::Or),
-                    ))),
-                    0xAB => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Load(
-                        Mem8Op::AluA(Alu8Op::Add),
-                    ))),
-                    0xAC => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Load16(
-                        Mem16Op::Compare(WordReg::X),
-                    ))),
-                    0xAD => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Jsr)),
-                    0xAE => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Load16(
-                        Mem16Op::Load(WordReg::X),
-                    ))),
-                    0xAF => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Store16(
-                        Store16Op::Store(WordReg::X),
-                    ))),
-                    0xB0 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Load(Mem8Op::AluA(
-                        Alu8Op::Sub,
-                    )))),
-                    0xB1 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Load(Mem8Op::Cmpa))),
-                    0xB2 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Load(Mem8Op::AluA(
-                        Alu8Op::SubCarry,
-                    )))),
-                    0xB3 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Load16(Mem16Op::AluD(
-                        Alu16Op::Sub,
-                    )))),
-                    0xB4 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Load(Mem8Op::AluA(
-                        Alu8Op::And,
-                    )))),
-                    0xB5 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Load(Mem8Op::AluA(
-                        Alu8Op::Bit,
-                    )))),
-                    0xB6 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Load(Mem8Op::Lda))),
-                    0xB7 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Store(Store8Op::Sta))),
-                    0xB8 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Load(Mem8Op::AluA(
-                        Alu8Op::Eor,
-                    )))),
-                    0xB9 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Load(Mem8Op::AluA(
-                        Alu8Op::AddCarry,
-                    )))),
-                    0xBA => self.read_next(CpuState::ReadExtendedHi(ExtOp::Load(Mem8Op::AluA(
-                        Alu8Op::Or,
-                    )))),
-                    0xBB => self.read_next(CpuState::ReadExtendedHi(ExtOp::Load(Mem8Op::AluA(
-                        Alu8Op::Add,
-                    )))),
-                    0xBC => self.read_next(CpuState::ReadExtendedHi(ExtOp::Load16(
-                        Mem16Op::Compare(WordReg::X),
-                    ))),
-                    0xBD => self.read_next(CpuState::ReadExtendedHi(ExtOp::Jsr)),
-                    0xBE => {
-                        self.read_next(CpuState::ReadExtendedHi(ExtOp::Load16(Mem16Op::Load(
-                            WordReg::X,
-                        ))));
-                    }
-                    0xBF => self.read_next(CpuState::ReadExtendedHi(ExtOp::Store16(
-                        Store16Op::Store(WordReg::X),
-                    ))),
-                    0xC0 => self.read_next(CpuState::ReadImm8(Imm8Op::AluB(Alu8Op::Sub))),
-                    0xC1 => self.read_next(CpuState::ReadImm8(Imm8Op::Cmpb)),
-                    0xC2 => self.read_next(CpuState::ReadImm8(Imm8Op::AluB(Alu8Op::SubCarry))),
-                    0xC3 => self.read_next(CpuState::ReadImm16Hi(Imm16Op::AluD(Alu16Op::Add))),
-                    0xC4 => self.read_next(CpuState::ReadImm8(Imm8Op::AluB(Alu8Op::And))),
-                    0xC5 => self.read_next(CpuState::ReadImm8(Imm8Op::AluB(Alu8Op::Bit))),
-                    0xC6 => self.read_next(CpuState::ReadImm8(Imm8Op::Ldb)),
-                    0xC8 => self.read_next(CpuState::ReadImm8(Imm8Op::AluB(Alu8Op::Eor))),
-                    0xC9 => self.read_next(CpuState::ReadImm8(Imm8Op::AluB(Alu8Op::AddCarry))),
-                    0xCA => self.read_next(CpuState::ReadImm8(Imm8Op::AluB(Alu8Op::Or))),
-                    0xCB => self.read_next(CpuState::ReadImm8(Imm8Op::AluB(Alu8Op::Add))),
-                    0xCC => self.read_next(CpuState::ReadImm16Hi(Imm16Op::Load(WordReg::D))),
-                    0xCE => self.read_next(CpuState::ReadImm16Hi(Imm16Op::Load(WordReg::U))),
-                    0xD0 => self.read_next(CpuState::ReadDirectOperand(Mem8Op::AluB(Alu8Op::Sub))),
-                    0xD1 => self.read_next(CpuState::ReadDirectOperand(Mem8Op::Cmpb)),
-                    0xD2 => {
-                        self.read_next(CpuState::ReadDirectOperand(Mem8Op::AluB(Alu8Op::SubCarry)));
-                    }
-                    0xD3 => {
-                        self.read_next(CpuState::ReadDirectOperand16(Mem16Op::AluD(Alu16Op::Add)))
-                    }
-                    0xD4 => self.read_next(CpuState::ReadDirectOperand(Mem8Op::AluB(Alu8Op::And))),
-                    0xD5 => self.read_next(CpuState::ReadDirectOperand(Mem8Op::AluB(Alu8Op::Bit))),
-                    0xD6 => self.read_next(CpuState::ReadDirectOperand(Mem8Op::Ldb)),
-                    0xD7 => self.read_next(CpuState::WriteDirectOperand(Store8Op::Stb)),
-                    0xD8 => self.read_next(CpuState::ReadDirectOperand(Mem8Op::AluB(Alu8Op::Eor))),
-                    0xD9 => {
-                        self.read_next(CpuState::ReadDirectOperand(Mem8Op::AluB(Alu8Op::AddCarry)));
-                    }
-                    0xDA => self.read_next(CpuState::ReadDirectOperand(Mem8Op::AluB(Alu8Op::Or))),
-                    0xDB => self.read_next(CpuState::ReadDirectOperand(Mem8Op::AluB(Alu8Op::Add))),
-                    0xDC => {
-                        self.read_next(CpuState::ReadDirectOperand16(Mem16Op::Load(WordReg::D)));
-                    }
-                    0xDD => {
-                        self.read_next(CpuState::WriteDirectOperand16(Store16Op::Store(
-                            WordReg::D,
-                        )));
-                    }
-                    0xDE => {
-                        self.read_next(CpuState::ReadDirectOperand16(Mem16Op::Load(WordReg::U)));
-                    }
-                    0xDF => {
-                        self.read_next(CpuState::WriteDirectOperand16(Store16Op::Store(
-                            WordReg::U,
-                        )));
-                    }
-                    0xE0 => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Load(
-                        Mem8Op::AluB(Alu8Op::Sub),
-                    ))),
-                    0xE1 => {
-                        self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Load(
-                            Mem8Op::Cmpb,
-                        )));
-                    }
-                    0xE2 => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Load(
-                        Mem8Op::AluB(Alu8Op::SubCarry),
-                    ))),
-                    0xE3 => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Load16(
-                        Mem16Op::AluD(Alu16Op::Add),
-                    ))),
-                    0xE4 => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Load(
-                        Mem8Op::AluB(Alu8Op::And),
-                    ))),
-                    0xE5 => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Load(
-                        Mem8Op::AluB(Alu8Op::Bit),
-                    ))),
-                    0xE6 => {
-                        self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Load(Mem8Op::Ldb)));
-                    }
-                    0xE7 => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Store(
-                        Store8Op::Stb,
-                    ))),
-                    0xE8 => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Load(
-                        Mem8Op::AluB(Alu8Op::Eor),
-                    ))),
-                    0xE9 => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Load(
-                        Mem8Op::AluB(Alu8Op::AddCarry),
-                    ))),
-                    0xEA => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Load(
-                        Mem8Op::AluB(Alu8Op::Or),
-                    ))),
-                    0xEB => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Load(
-                        Mem8Op::AluB(Alu8Op::Add),
-                    ))),
-                    0xEC => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Load16(
-                        Mem16Op::Load(WordReg::D),
-                    ))),
-                    0xED => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Store16(
-                        Store16Op::Store(WordReg::D),
-                    ))),
-                    0xEE => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Load16(
-                        Mem16Op::Load(WordReg::U),
-                    ))),
-                    0xEF => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Store16(
-                        Store16Op::Store(WordReg::U),
-                    ))),
-                    0xF0 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Load(Mem8Op::AluB(
-                        Alu8Op::Sub,
-                    )))),
-                    0xF1 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Load(Mem8Op::Cmpb))),
-                    0xF2 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Load(Mem8Op::AluB(
-                        Alu8Op::SubCarry,
-                    )))),
-                    0xF3 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Load16(Mem16Op::AluD(
-                        Alu16Op::Add,
-                    )))),
-                    0xF4 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Load(Mem8Op::AluB(
-                        Alu8Op::And,
-                    )))),
-                    0xF5 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Load(Mem8Op::AluB(
-                        Alu8Op::Bit,
-                    )))),
-                    0xF6 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Load(Mem8Op::Ldb))),
-                    0xF8 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Load(Mem8Op::AluB(
-                        Alu8Op::Eor,
-                    )))),
-                    0xF9 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Load(Mem8Op::AluB(
-                        Alu8Op::AddCarry,
-                    )))),
-                    0xFA => self.read_next(CpuState::ReadExtendedHi(ExtOp::Load(Mem8Op::AluB(
-                        Alu8Op::Or,
-                    )))),
-                    0xFB => self.read_next(CpuState::ReadExtendedHi(ExtOp::Load(Mem8Op::AluB(
-                        Alu8Op::Add,
-                    )))),
-                    0xF7 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Store(Store8Op::Stb))),
-                    0xFC => self.read_next(CpuState::ReadExtendedHi(ExtOp::Load16(Mem16Op::Load(
-                        WordReg::D,
-                    )))),
-                    0xFD => self.read_next(CpuState::ReadExtendedHi(ExtOp::Store16(
-                        Store16Op::Store(WordReg::D),
-                    ))),
-                    0xFE => {
-                        self.read_next(CpuState::ReadExtendedHi(ExtOp::Load16(Mem16Op::Load(
-                            WordReg::U,
-                        ))));
-                    }
-                    0xFF => self.read_next(CpuState::ReadExtendedHi(ExtOp::Store16(
-                        Store16Op::Store(WordReg::U),
-                    ))),
-                    _ => self.trap_illegal(opcode),
+                // Only these opcodes read the flags the last instruction left.
+                if !matches!(opcode, 0x87 | 0x8F | 0xC7 | 0xCF) {
+                    self.stack_work = StackWork::None;
                 }
+                self.start_primary_opcode(opcode);
             }
             CpuState::Prefix10 => {
                 let opcode = self.data_in;
@@ -1514,7 +978,40 @@ impl Mc6809 {
                     0xFF => self.read_next(CpuState::ReadExtendedHi(ExtOp::Store16(
                         Store16Op::Store(WordReg::S),
                     ))),
-                    _ => self.trap_illegal(opcode),
+                    // The first prefix counts. Each later one costs a cycle.
+                    0x10 | 0x11 => self.read_next(CpuState::Prefix10),
+                    0x20 => self.read_next(CpuState::ReadRel16Hi(Rel16Op::Branch(
+                        BranchCondition::Always,
+                    ))),
+                    0x3E => self.stack_and_read_vector(Vector::Swi2),
+                    0x87 | 0xC7 => {
+                        self.read_next(CpuState::ReadImm8(Imm8Op::Store { prefixed: true }));
+                    }
+                    0x8F => self.read_next(CpuState::ReadStoreImm16Hi {
+                        reg: WordReg::Y,
+                        prefixed: true,
+                    }),
+                    0xCF => self.read_next(CpuState::ReadStoreImm16Hi {
+                        reg: WordReg::S,
+                        prefixed: true,
+                    }),
+                    0xC3 => {
+                        self.read_next(CpuState::ReadImm16Hi(Imm16Op::AluD(Alu16Op::TestAddD)));
+                    }
+                    0xD3 => {
+                        self.read_next(CpuState::ReadDirectOperand16(Mem16Op::AluD(
+                            Alu16Op::TestAddD,
+                        )));
+                    }
+                    0xE3 => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Load16(
+                        Mem16Op::AluD(Alu16Op::TestAddD),
+                    ))),
+                    0xF3 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Load16(Mem16Op::AluD(
+                        Alu16Op::TestAddD,
+                    )))),
+                    // Sources disagree about this one, so it still halts.
+                    0x8D => self.trap_illegal(opcode),
+                    _ => self.start_primary_opcode(opcode),
                 }
             }
             CpuState::Prefix11 => {
@@ -1546,7 +1043,37 @@ impl Mc6809 {
                     0xBC => self.read_next(CpuState::ReadExtendedHi(ExtOp::Load16(
                         Mem16Op::Compare(WordReg::S),
                     ))),
-                    _ => self.trap_illegal(opcode),
+                    // The first prefix counts. Each later one costs a cycle.
+                    0x10 | 0x11 => self.read_next(CpuState::Prefix11),
+                    0x3E => self.stack_and_read_vector(Vector::Xfirq),
+                    0x87 | 0xC7 => {
+                        self.read_next(CpuState::ReadImm8(Imm8Op::Store { prefixed: true }));
+                    }
+                    0x8F => self.read_next(CpuState::ReadStoreImm16Hi {
+                        reg: WordReg::X,
+                        prefixed: true,
+                    }),
+                    0xCF => self.read_next(CpuState::ReadStoreImm16Hi {
+                        reg: WordReg::U,
+                        prefixed: true,
+                    }),
+                    0xC3 => {
+                        self.read_next(CpuState::ReadImm16Hi(Imm16Op::AluD(Alu16Op::TestAddU)));
+                    }
+                    0xD3 => {
+                        self.read_next(CpuState::ReadDirectOperand16(Mem16Op::AluD(
+                            Alu16Op::TestAddU,
+                        )));
+                    }
+                    0xE3 => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Load16(
+                        Mem16Op::AluD(Alu16Op::TestAddU),
+                    ))),
+                    0xF3 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Load16(Mem16Op::AluD(
+                        Alu16Op::TestAddU,
+                    )))),
+                    // Sources disagree about this one, so it still halts.
+                    0x8D => self.trap_illegal(opcode),
+                    _ => self.start_primary_opcode(opcode),
                 }
             }
             CpuState::NopInternal => {
@@ -1568,11 +1095,12 @@ impl Mc6809 {
             CpuState::ReadCcImm(op) => {
                 let value = self.data_in;
                 self.regs.pc = self.regs.pc.wrapping_add(1);
+                let remaining = if op == CcOp::SlowAnd { 2 } else { 1 };
                 match op {
-                    CcOp::And => self.regs.cc &= value,
+                    CcOp::And | CcOp::SlowAnd => self.regs.cc &= value,
                     CcOp::Or => self.regs.cc |= value,
                 }
-                self.read_next(CpuState::Internal { remaining: 1 });
+                self.read_next(CpuState::Internal { remaining });
             }
             CpuState::ReadTransferPostbyte(op) => {
                 let post = self.data_in;
@@ -2004,13 +1532,584 @@ impl Mc6809 {
             CpuState::ReadVectorLo { vector, hi } => {
                 self.regs.pc = u16::from_be_bytes([hi, self.data_in]);
                 match vector {
-                    Vector::Swi | Vector::Swi2 | Vector::Swi3 => self.start_internal_cycles(1),
+                    Vector::Swi | Vector::Swi2 | Vector::Swi3 | Vector::Xres | Vector::Xfirq => {
+                        self.start_internal_cycles(1)
+                    }
                     Vector::Firq | Vector::Irq | Vector::Nmi => self.next_fetch(),
                 }
             }
             CpuState::IllegalOpcode(_) => {
                 self.halt = true;
             }
+            CpuState::X18ReadMask => {
+                self.shift_and_mask_flags(self.data_in);
+                self.start_internal_cycles(1);
+            }
+            CpuState::ReadStoreImm16Hi { reg, prefixed } => {
+                let [_, lo] = self.read_word_reg(reg).to_be_bytes();
+                self.set_store_immediate_flags(prefixed);
+                if lo != 0 {
+                    self.regs.set_flag(FLAG_Z, false);
+                }
+                self.regs.set_flag(FLAG_V, false);
+                self.regs.pc = self.regs.pc.wrapping_add(1);
+                self.state = CpuState::WriteValue;
+                self.addr = self.regs.pc;
+                self.data = lo;
+                self.rw = false;
+                self.regs.pc = self.regs.pc.wrapping_add(1);
+            }
+            CpuState::HaltAndCatchFire => self.addr = self.addr.wrapping_add(1),
+        }
+    }
+
+    /// Start an opcode from the primary map.
+    ///
+    /// An opcode a prefix does not redefine also runs from here, one cycle
+    /// later than without the prefix.
+    fn start_primary_opcode(&mut self, opcode: u8) {
+        match opcode {
+            // The low opcode bit is ignored in NEG (00/01) and LSR
+            // (04/05), in every addressing mode.
+            0x00 | 0x01 => self.read_next(CpuState::ReadDirectRmwOperand(Rmw8Op::Neg)),
+            0x02 => self.read_next(CpuState::ReadDirectRmwOperand(Rmw8Op::Xnc)),
+            0x03 => self.read_next(CpuState::ReadDirectRmwOperand(Rmw8Op::Com)),
+            0x04 | 0x05 => self.read_next(CpuState::ReadDirectRmwOperand(Rmw8Op::Lsr)),
+            0x06 => self.read_next(CpuState::ReadDirectRmwOperand(Rmw8Op::Ror)),
+            0x07 => self.read_next(CpuState::ReadDirectRmwOperand(Rmw8Op::Asr)),
+            0x08 => self.read_next(CpuState::ReadDirectRmwOperand(Rmw8Op::Asl)),
+            0x09 => self.read_next(CpuState::ReadDirectRmwOperand(Rmw8Op::Rol)),
+            0x0A => self.read_next(CpuState::ReadDirectRmwOperand(Rmw8Op::Dec)),
+            0x0B => self.read_next(CpuState::ReadDirectRmwOperand(Rmw8Op::Xdec)),
+            0x0C => self.read_next(CpuState::ReadDirectRmwOperand(Rmw8Op::Inc)),
+            0x0D => self.read_next(CpuState::ReadDirectRmwOperand(Rmw8Op::Tst)),
+            0x0E => self.read_next(CpuState::ReadDirectJmpOperand),
+            0x0F => self.read_next(CpuState::ReadDirectRmwOperand(Rmw8Op::Clr)),
+            0x10 => self.read_next(CpuState::Prefix10),
+            0x11 => self.read_next(CpuState::Prefix11),
+            0x12 | 0x1B => {
+                // NOP discards a read of the next program byte.
+                // 1B is the hardware-observed undocumented alias.
+                self.read_next(CpuState::NopInternal);
+            }
+            0x13 => self.start_wait_for_interrupt_internal_cycles(3, false),
+            0x14 | 0x15 | 0xCD => self.read_next(CpuState::HaltAndCatchFire),
+            0x18 => self.read_next(CpuState::X18ReadMask),
+            0x16 => {
+                self.read_next(CpuState::ReadRel16Hi(Rel16Op::Branch(
+                    BranchCondition::Always,
+                )));
+            }
+            0x17 => self.read_next(CpuState::ReadRel16Hi(Rel16Op::Lbsr)),
+            0x19 => {
+                self.daa();
+                self.read_next(CpuState::Internal { remaining: 1 });
+            }
+            0x1A => self.read_next(CpuState::ReadCcImm(CcOp::Or)),
+            0x1C => self.read_next(CpuState::ReadCcImm(CcOp::And)),
+            0x1D => {
+                self.sex();
+                self.read_next(CpuState::Internal { remaining: 1 });
+            }
+            0x1E => self.read_next(CpuState::ReadTransferPostbyte(TransferOp::Exg)),
+            0x1F => self.read_next(CpuState::ReadTransferPostbyte(TransferOp::Tfr)),
+            0x20 => self.read_next(CpuState::ReadRel8(Rel8Op::Branch(BranchCondition::Always))),
+            0x21 => self.read_next(CpuState::ReadRel8(Rel8Op::Branch(BranchCondition::Never))),
+            0x22 => {
+                self.read_next(CpuState::ReadRel8(Rel8Op::Branch(BranchCondition::Hi)));
+            }
+            0x23 => {
+                self.read_next(CpuState::ReadRel8(Rel8Op::Branch(BranchCondition::Ls)));
+            }
+            0x24 => {
+                self.read_next(CpuState::ReadRel8(Rel8Op::Branch(BranchCondition::Cc)));
+            }
+            0x25 => {
+                self.read_next(CpuState::ReadRel8(Rel8Op::Branch(BranchCondition::Cs)));
+            }
+            0x26 => {
+                self.read_next(CpuState::ReadRel8(Rel8Op::Branch(BranchCondition::Ne)));
+            }
+            0x27 => {
+                self.read_next(CpuState::ReadRel8(Rel8Op::Branch(BranchCondition::Eq)));
+            }
+            0x28 => {
+                self.read_next(CpuState::ReadRel8(Rel8Op::Branch(BranchCondition::Vc)));
+            }
+            0x29 => {
+                self.read_next(CpuState::ReadRel8(Rel8Op::Branch(BranchCondition::Vs)));
+            }
+            0x2A => {
+                self.read_next(CpuState::ReadRel8(Rel8Op::Branch(BranchCondition::Pl)));
+            }
+            0x2B => {
+                self.read_next(CpuState::ReadRel8(Rel8Op::Branch(BranchCondition::Mi)));
+            }
+            0x2C => {
+                self.read_next(CpuState::ReadRel8(Rel8Op::Branch(BranchCondition::Ge)));
+            }
+            0x2D => {
+                self.read_next(CpuState::ReadRel8(Rel8Op::Branch(BranchCondition::Lt)));
+            }
+            0x2E => {
+                self.read_next(CpuState::ReadRel8(Rel8Op::Branch(BranchCondition::Gt)));
+            }
+            0x2F => {
+                self.read_next(CpuState::ReadRel8(Rel8Op::Branch(BranchCondition::Le)));
+            }
+            0x30 => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Lea(Reg16::X))),
+            0x31 => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Lea(Reg16::Y))),
+            0x32 => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Lea(Reg16::S))),
+            0x33 => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Lea(Reg16::U))),
+            0x34 => self.read_next(CpuState::ReadStackPostbyte(StackOp::PushS)),
+            0x35 => self.read_next(CpuState::ReadStackPostbyte(StackOp::PullS)),
+            0x36 => self.read_next(CpuState::ReadStackPostbyte(StackOp::PushU)),
+            0x37 => self.read_next(CpuState::ReadStackPostbyte(StackOp::PullU)),
+            0x3B => {
+                self.state = CpuState::RtiReadCc;
+                self.addr = self.regs.s;
+                self.rw = true;
+                self.sync = false;
+            }
+            0x3C => self.read_next(CpuState::ReadCwaiMask),
+            0x39 => self.prepare_pull_word(Pull16Op::Pc),
+            0x38 => self.read_next(CpuState::ReadCcImm(CcOp::SlowAnd)),
+            0x3E => self.stack_and_read_vector(Vector::Xres),
+            0x3A => {
+                self.abx();
+                self.read_next(CpuState::Internal { remaining: 2 });
+            }
+            0x3D => {
+                self.mul();
+                self.read_next(CpuState::Internal { remaining: 10 });
+            }
+            0x3F => self.start_software_interrupt(Vector::Swi),
+            0x40 | 0x41 => {
+                self.regs.a = self.rmw8(Rmw8Op::Neg, self.regs.a).unwrap_or(self.regs.a);
+                self.read_next(CpuState::Internal { remaining: 1 });
+            }
+            0x42 => {
+                self.regs.a = self.rmw8(Rmw8Op::Xnc, self.regs.a).unwrap_or(self.regs.a);
+                self.read_next(CpuState::Internal { remaining: 1 });
+            }
+            0x43 => {
+                self.regs.a = self.rmw8(Rmw8Op::Com, self.regs.a).unwrap_or(self.regs.a);
+                self.read_next(CpuState::Internal { remaining: 1 });
+            }
+            0x44 | 0x45 => {
+                self.regs.a = self.rmw8(Rmw8Op::Lsr, self.regs.a).unwrap_or(self.regs.a);
+                self.read_next(CpuState::Internal { remaining: 1 });
+            }
+            0x46 => {
+                self.regs.a = self.rmw8(Rmw8Op::Ror, self.regs.a).unwrap_or(self.regs.a);
+                self.read_next(CpuState::Internal { remaining: 1 });
+            }
+            0x47 => {
+                self.regs.a = self.rmw8(Rmw8Op::Asr, self.regs.a).unwrap_or(self.regs.a);
+                self.read_next(CpuState::Internal { remaining: 1 });
+            }
+            0x48 => {
+                self.regs.a = self.rmw8(Rmw8Op::Asl, self.regs.a).unwrap_or(self.regs.a);
+                self.read_next(CpuState::Internal { remaining: 1 });
+            }
+            0x49 => {
+                self.regs.a = self.rmw8(Rmw8Op::Rol, self.regs.a).unwrap_or(self.regs.a);
+                self.read_next(CpuState::Internal { remaining: 1 });
+            }
+            0x4A => {
+                self.regs.a = self.rmw8(Rmw8Op::Dec, self.regs.a).unwrap_or(self.regs.a);
+                self.read_next(CpuState::Internal { remaining: 1 });
+            }
+            0x4B => {
+                self.regs.a = self.rmw8(Rmw8Op::Xdec, self.regs.a).unwrap_or(self.regs.a);
+                self.read_next(CpuState::Internal { remaining: 1 });
+            }
+            0x4C => {
+                self.regs.a = self.rmw8(Rmw8Op::Inc, self.regs.a).unwrap_or(self.regs.a);
+                self.read_next(CpuState::Internal { remaining: 1 });
+            }
+            0x4D => {
+                self.rmw8(Rmw8Op::Tst, self.regs.a);
+                self.start_internal_cycles(1);
+            }
+            0x4E => {
+                let carry = self.regs.flag(FLAG_C);
+                self.clear_a();
+                self.regs.set_flag(FLAG_C, carry);
+                self.read_next(CpuState::ClrAInternal);
+            }
+            0x4F => {
+                self.clear_a();
+                self.read_next(CpuState::ClrAInternal);
+            }
+            0x50 | 0x51 => {
+                self.regs.b = self.rmw8(Rmw8Op::Neg, self.regs.b).unwrap_or(self.regs.b);
+                self.read_next(CpuState::Internal { remaining: 1 });
+            }
+            0x52 => {
+                self.regs.b = self.rmw8(Rmw8Op::Xnc, self.regs.b).unwrap_or(self.regs.b);
+                self.read_next(CpuState::Internal { remaining: 1 });
+            }
+            0x53 => {
+                self.regs.b = self.rmw8(Rmw8Op::Com, self.regs.b).unwrap_or(self.regs.b);
+                self.read_next(CpuState::Internal { remaining: 1 });
+            }
+            0x54 | 0x55 => {
+                self.regs.b = self.rmw8(Rmw8Op::Lsr, self.regs.b).unwrap_or(self.regs.b);
+                self.read_next(CpuState::Internal { remaining: 1 });
+            }
+            0x56 => {
+                self.regs.b = self.rmw8(Rmw8Op::Ror, self.regs.b).unwrap_or(self.regs.b);
+                self.read_next(CpuState::Internal { remaining: 1 });
+            }
+            0x57 => {
+                self.regs.b = self.rmw8(Rmw8Op::Asr, self.regs.b).unwrap_or(self.regs.b);
+                self.read_next(CpuState::Internal { remaining: 1 });
+            }
+            0x58 => {
+                self.regs.b = self.rmw8(Rmw8Op::Asl, self.regs.b).unwrap_or(self.regs.b);
+                self.read_next(CpuState::Internal { remaining: 1 });
+            }
+            0x59 => {
+                self.regs.b = self.rmw8(Rmw8Op::Rol, self.regs.b).unwrap_or(self.regs.b);
+                self.read_next(CpuState::Internal { remaining: 1 });
+            }
+            0x5A => {
+                self.regs.b = self.rmw8(Rmw8Op::Dec, self.regs.b).unwrap_or(self.regs.b);
+                self.read_next(CpuState::Internal { remaining: 1 });
+            }
+            0x5B => {
+                self.regs.b = self.rmw8(Rmw8Op::Xdec, self.regs.b).unwrap_or(self.regs.b);
+                self.read_next(CpuState::Internal { remaining: 1 });
+            }
+            0x5C => {
+                self.regs.b = self.rmw8(Rmw8Op::Inc, self.regs.b).unwrap_or(self.regs.b);
+                self.read_next(CpuState::Internal { remaining: 1 });
+            }
+            0x5D => {
+                self.rmw8(Rmw8Op::Tst, self.regs.b);
+                self.start_internal_cycles(1);
+            }
+            0x5E => {
+                let carry = self.regs.flag(FLAG_C);
+                self.clear_b();
+                self.regs.set_flag(FLAG_C, carry);
+                self.read_next(CpuState::ClrBInternal);
+            }
+            0x5F => {
+                self.clear_b();
+                self.read_next(CpuState::ClrBInternal);
+            }
+            0x60 | 0x61 => {
+                self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Rmw(Rmw8Op::Neg)))
+            }
+            0x62 => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Rmw(Rmw8Op::Xnc))),
+            0x63 => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Rmw(Rmw8Op::Com))),
+            0x64 | 0x65 => {
+                self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Rmw(Rmw8Op::Lsr)))
+            }
+            0x66 => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Rmw(Rmw8Op::Ror))),
+            0x67 => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Rmw(Rmw8Op::Asr))),
+            0x68 => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Rmw(Rmw8Op::Asl))),
+            0x69 => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Rmw(Rmw8Op::Rol))),
+            0x6A => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Rmw(Rmw8Op::Dec))),
+            0x6B => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Rmw(Rmw8Op::Xdec))),
+            0x6C => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Rmw(Rmw8Op::Inc))),
+            0x6D => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Rmw(Rmw8Op::Tst))),
+            0x6E => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Jmp)),
+            0x6F => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Rmw(Rmw8Op::Clr))),
+            0x70 | 0x71 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Rmw(Rmw8Op::Neg))),
+            0x72 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Rmw(Rmw8Op::Xnc))),
+            0x73 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Rmw(Rmw8Op::Com))),
+            0x74 | 0x75 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Rmw(Rmw8Op::Lsr))),
+            0x76 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Rmw(Rmw8Op::Ror))),
+            0x77 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Rmw(Rmw8Op::Asr))),
+            0x78 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Rmw(Rmw8Op::Asl))),
+            0x79 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Rmw(Rmw8Op::Rol))),
+            0x7A => self.read_next(CpuState::ReadExtendedHi(ExtOp::Rmw(Rmw8Op::Dec))),
+            0x7B => self.read_next(CpuState::ReadExtendedHi(ExtOp::Rmw(Rmw8Op::Xdec))),
+            0x7C => self.read_next(CpuState::ReadExtendedHi(ExtOp::Rmw(Rmw8Op::Inc))),
+            0x7D => self.read_next(CpuState::ReadExtendedHi(ExtOp::Rmw(Rmw8Op::Tst))),
+            0x7E => self.read_next(CpuState::ReadExtendedHi(ExtOp::Jmp)),
+            0x7F => self.read_next(CpuState::ReadExtendedHi(ExtOp::Rmw(Rmw8Op::Clr))),
+            0x80 => self.read_next(CpuState::ReadImm8(Imm8Op::AluA(Alu8Op::Sub))),
+            0x81 => self.read_next(CpuState::ReadImm8(Imm8Op::Cmpa)),
+            0x82 => self.read_next(CpuState::ReadImm8(Imm8Op::AluA(Alu8Op::SubCarry))),
+            0x83 => self.read_next(CpuState::ReadImm16Hi(Imm16Op::AluD(Alu16Op::Sub))),
+            0x84 => self.read_next(CpuState::ReadImm8(Imm8Op::AluA(Alu8Op::And))),
+            0x85 => self.read_next(CpuState::ReadImm8(Imm8Op::AluA(Alu8Op::Bit))),
+            0x86 => self.read_next(CpuState::ReadImm8(Imm8Op::Lda)),
+            0x87 | 0xC7 => {
+                self.read_next(CpuState::ReadImm8(Imm8Op::Store { prefixed: false }));
+            }
+            0x8F => self.read_next(CpuState::ReadStoreImm16Hi {
+                reg: WordReg::X,
+                prefixed: false,
+            }),
+            0xCF => self.read_next(CpuState::ReadStoreImm16Hi {
+                reg: WordReg::U,
+                prefixed: false,
+            }),
+            0x88 => self.read_next(CpuState::ReadImm8(Imm8Op::AluA(Alu8Op::Eor))),
+            0x89 => self.read_next(CpuState::ReadImm8(Imm8Op::AluA(Alu8Op::AddCarry))),
+            0x8A => self.read_next(CpuState::ReadImm8(Imm8Op::AluA(Alu8Op::Or))),
+            0x8B => self.read_next(CpuState::ReadImm8(Imm8Op::AluA(Alu8Op::Add))),
+            0x8D => self.read_next(CpuState::ReadRel8(Rel8Op::Bsr)),
+            0x8C => {
+                self.read_next(CpuState::ReadImm16Hi(Imm16Op::Compare(WordReg::X)));
+            }
+            0x8E => self.read_next(CpuState::ReadImm16Hi(Imm16Op::Load(WordReg::X))),
+            0x90 => self.read_next(CpuState::ReadDirectOperand(Mem8Op::AluA(Alu8Op::Sub))),
+            0x91 => self.read_next(CpuState::ReadDirectOperand(Mem8Op::Cmpa)),
+            0x92 => {
+                self.read_next(CpuState::ReadDirectOperand(Mem8Op::AluA(Alu8Op::SubCarry)));
+            }
+            0x93 => self.read_next(CpuState::ReadDirectOperand16(Mem16Op::AluD(Alu16Op::Sub))),
+            0x94 => self.read_next(CpuState::ReadDirectOperand(Mem8Op::AluA(Alu8Op::And))),
+            0x95 => self.read_next(CpuState::ReadDirectOperand(Mem8Op::AluA(Alu8Op::Bit))),
+            0x96 => self.read_next(CpuState::ReadDirectOperand(Mem8Op::Lda)),
+            0x97 => self.read_next(CpuState::WriteDirectOperand(Store8Op::Sta)),
+            0x98 => self.read_next(CpuState::ReadDirectOperand(Mem8Op::AluA(Alu8Op::Eor))),
+            0x99 => {
+                self.read_next(CpuState::ReadDirectOperand(Mem8Op::AluA(Alu8Op::AddCarry)));
+            }
+            0x9A => self.read_next(CpuState::ReadDirectOperand(Mem8Op::AluA(Alu8Op::Or))),
+            0x9B => self.read_next(CpuState::ReadDirectOperand(Mem8Op::AluA(Alu8Op::Add))),
+            0x9C => self.read_next(CpuState::ReadDirectOperand16(Mem16Op::Compare(WordReg::X))),
+            0x9D => self.read_next(CpuState::ReadDirectJsrOperand),
+            0x9E => {
+                self.read_next(CpuState::ReadDirectOperand16(Mem16Op::Load(WordReg::X)));
+            }
+            0x9F => {
+                self.read_next(CpuState::WriteDirectOperand16(Store16Op::Store(WordReg::X)));
+            }
+            0xA0 => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Load(
+                Mem8Op::AluA(Alu8Op::Sub),
+            ))),
+            0xA1 => {
+                self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Load(Mem8Op::Cmpa)));
+            }
+            0xA2 => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Load(
+                Mem8Op::AluA(Alu8Op::SubCarry),
+            ))),
+            0xA3 => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Load16(
+                Mem16Op::AluD(Alu16Op::Sub),
+            ))),
+            0xA4 => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Load(
+                Mem8Op::AluA(Alu8Op::And),
+            ))),
+            0xA5 => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Load(
+                Mem8Op::AluA(Alu8Op::Bit),
+            ))),
+            0xA6 => {
+                self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Load(Mem8Op::Lda)));
+            }
+            0xA7 => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Store(
+                Store8Op::Sta,
+            ))),
+            0xA8 => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Load(
+                Mem8Op::AluA(Alu8Op::Eor),
+            ))),
+            0xA9 => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Load(
+                Mem8Op::AluA(Alu8Op::AddCarry),
+            ))),
+            0xAA => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Load(
+                Mem8Op::AluA(Alu8Op::Or),
+            ))),
+            0xAB => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Load(
+                Mem8Op::AluA(Alu8Op::Add),
+            ))),
+            0xAC => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Load16(
+                Mem16Op::Compare(WordReg::X),
+            ))),
+            0xAD => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Jsr)),
+            0xAE => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Load16(
+                Mem16Op::Load(WordReg::X),
+            ))),
+            0xAF => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Store16(
+                Store16Op::Store(WordReg::X),
+            ))),
+            0xB0 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Load(Mem8Op::AluA(
+                Alu8Op::Sub,
+            )))),
+            0xB1 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Load(Mem8Op::Cmpa))),
+            0xB2 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Load(Mem8Op::AluA(
+                Alu8Op::SubCarry,
+            )))),
+            0xB3 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Load16(Mem16Op::AluD(
+                Alu16Op::Sub,
+            )))),
+            0xB4 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Load(Mem8Op::AluA(
+                Alu8Op::And,
+            )))),
+            0xB5 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Load(Mem8Op::AluA(
+                Alu8Op::Bit,
+            )))),
+            0xB6 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Load(Mem8Op::Lda))),
+            0xB7 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Store(Store8Op::Sta))),
+            0xB8 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Load(Mem8Op::AluA(
+                Alu8Op::Eor,
+            )))),
+            0xB9 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Load(Mem8Op::AluA(
+                Alu8Op::AddCarry,
+            )))),
+            0xBA => self.read_next(CpuState::ReadExtendedHi(ExtOp::Load(Mem8Op::AluA(
+                Alu8Op::Or,
+            )))),
+            0xBB => self.read_next(CpuState::ReadExtendedHi(ExtOp::Load(Mem8Op::AluA(
+                Alu8Op::Add,
+            )))),
+            0xBC => self.read_next(CpuState::ReadExtendedHi(ExtOp::Load16(Mem16Op::Compare(
+                WordReg::X,
+            )))),
+            0xBD => self.read_next(CpuState::ReadExtendedHi(ExtOp::Jsr)),
+            0xBE => {
+                self.read_next(CpuState::ReadExtendedHi(ExtOp::Load16(Mem16Op::Load(
+                    WordReg::X,
+                ))));
+            }
+            0xBF => self.read_next(CpuState::ReadExtendedHi(ExtOp::Store16(Store16Op::Store(
+                WordReg::X,
+            )))),
+            0xC0 => self.read_next(CpuState::ReadImm8(Imm8Op::AluB(Alu8Op::Sub))),
+            0xC1 => self.read_next(CpuState::ReadImm8(Imm8Op::Cmpb)),
+            0xC2 => self.read_next(CpuState::ReadImm8(Imm8Op::AluB(Alu8Op::SubCarry))),
+            0xC3 => self.read_next(CpuState::ReadImm16Hi(Imm16Op::AluD(Alu16Op::Add))),
+            0xC4 => self.read_next(CpuState::ReadImm8(Imm8Op::AluB(Alu8Op::And))),
+            0xC5 => self.read_next(CpuState::ReadImm8(Imm8Op::AluB(Alu8Op::Bit))),
+            0xC6 => self.read_next(CpuState::ReadImm8(Imm8Op::Ldb)),
+            0xC8 => self.read_next(CpuState::ReadImm8(Imm8Op::AluB(Alu8Op::Eor))),
+            0xC9 => self.read_next(CpuState::ReadImm8(Imm8Op::AluB(Alu8Op::AddCarry))),
+            0xCA => self.read_next(CpuState::ReadImm8(Imm8Op::AluB(Alu8Op::Or))),
+            0xCB => self.read_next(CpuState::ReadImm8(Imm8Op::AluB(Alu8Op::Add))),
+            0xCC => self.read_next(CpuState::ReadImm16Hi(Imm16Op::Load(WordReg::D))),
+            0xCE => self.read_next(CpuState::ReadImm16Hi(Imm16Op::Load(WordReg::U))),
+            0xD0 => self.read_next(CpuState::ReadDirectOperand(Mem8Op::AluB(Alu8Op::Sub))),
+            0xD1 => self.read_next(CpuState::ReadDirectOperand(Mem8Op::Cmpb)),
+            0xD2 => {
+                self.read_next(CpuState::ReadDirectOperand(Mem8Op::AluB(Alu8Op::SubCarry)));
+            }
+            0xD3 => self.read_next(CpuState::ReadDirectOperand16(Mem16Op::AluD(Alu16Op::Add))),
+            0xD4 => self.read_next(CpuState::ReadDirectOperand(Mem8Op::AluB(Alu8Op::And))),
+            0xD5 => self.read_next(CpuState::ReadDirectOperand(Mem8Op::AluB(Alu8Op::Bit))),
+            0xD6 => self.read_next(CpuState::ReadDirectOperand(Mem8Op::Ldb)),
+            0xD7 => self.read_next(CpuState::WriteDirectOperand(Store8Op::Stb)),
+            0xD8 => self.read_next(CpuState::ReadDirectOperand(Mem8Op::AluB(Alu8Op::Eor))),
+            0xD9 => {
+                self.read_next(CpuState::ReadDirectOperand(Mem8Op::AluB(Alu8Op::AddCarry)));
+            }
+            0xDA => self.read_next(CpuState::ReadDirectOperand(Mem8Op::AluB(Alu8Op::Or))),
+            0xDB => self.read_next(CpuState::ReadDirectOperand(Mem8Op::AluB(Alu8Op::Add))),
+            0xDC => {
+                self.read_next(CpuState::ReadDirectOperand16(Mem16Op::Load(WordReg::D)));
+            }
+            0xDD => {
+                self.read_next(CpuState::WriteDirectOperand16(Store16Op::Store(WordReg::D)));
+            }
+            0xDE => {
+                self.read_next(CpuState::ReadDirectOperand16(Mem16Op::Load(WordReg::U)));
+            }
+            0xDF => {
+                self.read_next(CpuState::WriteDirectOperand16(Store16Op::Store(WordReg::U)));
+            }
+            0xE0 => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Load(
+                Mem8Op::AluB(Alu8Op::Sub),
+            ))),
+            0xE1 => {
+                self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Load(Mem8Op::Cmpb)));
+            }
+            0xE2 => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Load(
+                Mem8Op::AluB(Alu8Op::SubCarry),
+            ))),
+            0xE3 => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Load16(
+                Mem16Op::AluD(Alu16Op::Add),
+            ))),
+            0xE4 => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Load(
+                Mem8Op::AluB(Alu8Op::And),
+            ))),
+            0xE5 => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Load(
+                Mem8Op::AluB(Alu8Op::Bit),
+            ))),
+            0xE6 => {
+                self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Load(Mem8Op::Ldb)));
+            }
+            0xE7 => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Store(
+                Store8Op::Stb,
+            ))),
+            0xE8 => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Load(
+                Mem8Op::AluB(Alu8Op::Eor),
+            ))),
+            0xE9 => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Load(
+                Mem8Op::AluB(Alu8Op::AddCarry),
+            ))),
+            0xEA => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Load(
+                Mem8Op::AluB(Alu8Op::Or),
+            ))),
+            0xEB => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Load(
+                Mem8Op::AluB(Alu8Op::Add),
+            ))),
+            0xEC => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Load16(
+                Mem16Op::Load(WordReg::D),
+            ))),
+            0xED => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Store16(
+                Store16Op::Store(WordReg::D),
+            ))),
+            0xEE => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Load16(
+                Mem16Op::Load(WordReg::U),
+            ))),
+            0xEF => self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Store16(
+                Store16Op::Store(WordReg::U),
+            ))),
+            0xF0 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Load(Mem8Op::AluB(
+                Alu8Op::Sub,
+            )))),
+            0xF1 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Load(Mem8Op::Cmpb))),
+            0xF2 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Load(Mem8Op::AluB(
+                Alu8Op::SubCarry,
+            )))),
+            0xF3 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Load16(Mem16Op::AluD(
+                Alu16Op::Add,
+            )))),
+            0xF4 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Load(Mem8Op::AluB(
+                Alu8Op::And,
+            )))),
+            0xF5 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Load(Mem8Op::AluB(
+                Alu8Op::Bit,
+            )))),
+            0xF6 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Load(Mem8Op::Ldb))),
+            0xF8 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Load(Mem8Op::AluB(
+                Alu8Op::Eor,
+            )))),
+            0xF9 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Load(Mem8Op::AluB(
+                Alu8Op::AddCarry,
+            )))),
+            0xFA => self.read_next(CpuState::ReadExtendedHi(ExtOp::Load(Mem8Op::AluB(
+                Alu8Op::Or,
+            )))),
+            0xFB => self.read_next(CpuState::ReadExtendedHi(ExtOp::Load(Mem8Op::AluB(
+                Alu8Op::Add,
+            )))),
+            0xF7 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Store(Store8Op::Stb))),
+            0xFC => self.read_next(CpuState::ReadExtendedHi(ExtOp::Load16(Mem16Op::Load(
+                WordReg::D,
+            )))),
+            0xFD => self.read_next(CpuState::ReadExtendedHi(ExtOp::Store16(Store16Op::Store(
+                WordReg::D,
+            )))),
+            0xFE => {
+                self.read_next(CpuState::ReadExtendedHi(ExtOp::Load16(Mem16Op::Load(
+                    WordReg::U,
+                ))));
+            }
+            0xFF => self.read_next(CpuState::ReadExtendedHi(ExtOp::Store16(Store16Op::Store(
+                WordReg::U,
+            )))),
+        }
+        // A store immediate after one of these sees A (or, for SEX, B) less one.
+        match opcode {
+            0x19 | 0x40..=0x4D => self.leave_store_immediate_result(self.regs.a),
+            0x1D => self.leave_store_immediate_result(self.regs.b),
+            _ => {}
         }
     }
 
@@ -2023,10 +2122,57 @@ impl Mc6809 {
 
     fn next_fetch(&mut self) {
         self.state = CpuState::Fetch;
-        self.stack_work = StackWork::None;
+        if !matches!(self.stack_work, StackWork::StoreImmediateFlags(_)) {
+            self.stack_work = StackWork::None;
+        }
         self.addr = self.regs.pc;
         self.rw = true;
         self.sync = true;
+    }
+
+    /// Record a result for a store immediate that comes next: it will see the
+    /// flags of that result less one.
+    fn leave_store_immediate_result(&mut self, result: u8) {
+        self.leave_store_immediate_flags(result.wrapping_sub(1), result == 0x80);
+    }
+
+    fn leave_store_immediate_flags(&mut self, result: u8, overflow: bool) {
+        let mut flags = 0;
+        if result & 0x80 != 0 {
+            flags |= FLAG_N;
+        }
+        if result == 0 {
+            flags |= FLAG_Z;
+        }
+        if overflow {
+            flags |= FLAG_V;
+        }
+        self.stack_work = StackWork::StoreImmediateFlags(flags);
+    }
+
+    /// Set the flags of a store immediate.
+    ///
+    /// Without a prefix they depend on the instruction before, in groups that
+    /// David Banks found by running each on a real 6809 ("Undocumented 6809
+    /// Behaviours", 6809Decoder wiki). Any other instruction leaves N alone
+    /// set, as a prefix does.
+    fn set_store_immediate_flags(&mut self, prefixed: bool) {
+        let flags = match self.stack_work {
+            StackWork::StoreImmediateFlags(flags) if !prefixed => flags,
+            _ => FLAG_N,
+        };
+        self.stack_work = StackWork::None;
+        self.regs.cc = (self.regs.cc & !(FLAG_N | FLAG_Z | FLAG_V)) | flags;
+    }
+
+    /// Opcode 18: move every flag up one place and mask it with the next
+    /// program byte. Z also reaches V, and C clears.
+    fn shift_and_mask_flags(&mut self, mask: u8) {
+        let cc = self.regs.cc;
+        self.regs.cc = (cc & mask & 0x7F) << 1;
+        if cc & mask & FLAG_Z != 0 {
+            self.regs.cc |= FLAG_V;
+        }
     }
 
     fn start_dummy_access(&mut self) {
@@ -2083,7 +2229,9 @@ impl Mc6809 {
         let mask = match vector {
             Vector::Firq => 0x81,
             Vector::Irq | Vector::Nmi => 0xFF,
-            Vector::Swi | Vector::Swi2 | Vector::Swi3 => unreachable!(),
+            Vector::Swi | Vector::Swi2 | Vector::Swi3 | Vector::Xres | Vector::Xfirq => {
+                unreachable!()
+            }
         };
         self.start_stack_push(
             StackPointer::S,
@@ -2092,9 +2240,15 @@ impl Mc6809 {
         );
     }
 
-    /// Read and discard the next program byte, idle, then stack every register.
     fn start_software_interrupt(&mut self, vector: Vector) {
         self.regs.set_flag(FLAG_E, true);
+        self.stack_and_read_vector(vector);
+    }
+
+    /// Read and discard the next program byte, idle, then stack every register.
+    ///
+    /// Opcode 3E enters here, so it stacks the flags without setting E.
+    fn stack_and_read_vector(&mut self, vector: Vector) {
         self.prepare_stack_push(
             StackPointer::S,
             0xFF,
@@ -2111,7 +2265,7 @@ impl Mc6809 {
             Vector::Irq | Vector::Nmi => {
                 self.regs.set_flag(FLAG_E, true);
             }
-            Vector::Swi | Vector::Swi2 | Vector::Swi3 => {}
+            Vector::Swi | Vector::Swi2 | Vector::Swi3 | Vector::Xres | Vector::Xfirq => {}
         }
     }
 
@@ -2124,7 +2278,7 @@ impl Mc6809 {
             Vector::Irq | Vector::Nmi => {
                 self.regs.set_flag(FLAG_I, true);
             }
-            Vector::Swi2 | Vector::Swi3 => {}
+            Vector::Swi2 | Vector::Swi3 | Vector::Xres | Vector::Xfirq => {}
         }
     }
 
@@ -2216,15 +2370,20 @@ impl Mc6809 {
             Imm8Op::Lda => {
                 self.regs.a = value;
                 self.set_load_flags8(value);
+                self.leave_store_immediate_flags(value, false);
             }
             Imm8Op::Ldb => {
                 self.regs.b = value;
                 self.set_load_flags8(value);
             }
-            Imm8Op::Cmpa => self.compare8(self.regs.a, value),
+            Imm8Op::Cmpa => {
+                self.compare8(self.regs.a, value);
+                self.leave_store_immediate_flags(0, false);
+            }
             Imm8Op::Cmpb => self.compare8(self.regs.b, value),
             Imm8Op::AluA(op) => self.alu_a(op, value),
             Imm8Op::AluB(op) => self.alu_b(op, value),
+            Imm8Op::Store { prefixed } => self.set_store_immediate_flags(prefixed),
         }
     }
 
@@ -2233,12 +2392,16 @@ impl Mc6809 {
             Mem8Op::Lda => {
                 self.regs.a = value;
                 self.set_load_flags8(value);
+                self.leave_store_immediate_flags(value, false);
             }
             Mem8Op::Ldb => {
                 self.regs.b = value;
                 self.set_load_flags8(value);
             }
-            Mem8Op::Cmpa => self.compare8(self.regs.a, value),
+            Mem8Op::Cmpa => {
+                self.compare8(self.regs.a, value);
+                self.leave_store_immediate_flags(0, false);
+            }
             Mem8Op::Cmpb => self.compare8(self.regs.b, value),
             Mem8Op::AluA(op) => self.alu_a(op, value),
             Mem8Op::AluB(op) => self.alu_b(op, value),
@@ -2250,6 +2413,9 @@ impl Mc6809 {
             Imm16Op::Load(reg) => {
                 self.write_word_reg(reg, value);
                 self.set_load_flags16(value);
+                if reg == WordReg::D {
+                    self.leave_store_immediate_flags(self.regs.a, false);
+                }
             }
             Imm16Op::Compare(reg) => self.compare16(self.read_word_reg(reg), value),
             Imm16Op::AluD(op) => self.alu_d(op, value),
@@ -2261,6 +2427,9 @@ impl Mc6809 {
             Mem16Op::Load(reg) => {
                 self.write_word_reg(reg, value);
                 self.set_load_flags16(value);
+                if reg == WordReg::D {
+                    self.leave_store_immediate_flags(self.regs.a, false);
+                }
             }
             Mem16Op::Compare(reg) => self.compare16(self.read_word_reg(reg), value),
             Mem16Op::AluD(op) => self.alu_d(op, value),
@@ -2287,7 +2456,8 @@ impl Mc6809 {
         }
 
         match Self::indexed_low5(post) {
-            0x00 => {
+            // Motorola does not allow `[,R+]` or `[,-R]`, but both work.
+            0x00 | 0x10 => {
                 self.set_index_base(post, base.wrapping_add(1));
                 self.start_indexed_compute(op, base, post, 1, 2);
             }
@@ -2295,7 +2465,7 @@ impl Mc6809 {
                 self.set_index_base(post, base.wrapping_add(2));
                 self.start_indexed_compute(op, base, post, 1, 3);
             }
-            0x02 => {
+            0x02 | 0x12 => {
                 let addr = base.wrapping_sub(1);
                 self.set_index_base(post, addr);
                 self.start_indexed_compute(op, addr, post, 1, 2);
@@ -2310,7 +2480,8 @@ impl Mc6809 {
                 let addr = base.wrapping_add_signed(i16::from(self.regs.b as i8));
                 self.start_indexed_compute(op, addr, post, 1, 1);
             }
-            0x06 | 0x16 => {
+            // x7 is an undocumented second encoding of `A,R`.
+            0x06 | 0x07 | 0x16 | 0x17 => {
                 let addr = base.wrapping_add_signed(i16::from(self.regs.a as i8));
                 self.start_indexed_compute(op, addr, post, 1, 1);
             }
@@ -2319,15 +2490,20 @@ impl Mc6809 {
                 post,
                 extra_cycles: 0,
             }),
-            0x09 | 0x0D | 0x19 | 0x1D | 0x1F => self.read_next(CpuState::ReadIndexedOffset16Hi {
-                op,
-                post,
-                extra_cycles: 0,
-            }),
+            // 0F is the extended mode without its indirection, also undocumented.
+            0x09 | 0x0D | 0x0F | 0x19 | 0x1D | 0x1F => {
+                self.read_next(CpuState::ReadIndexedOffset16Hi {
+                    op,
+                    post,
+                    extra_cycles: 0,
+                })
+            }
             0x0B | 0x1B => {
                 let addr = base.wrapping_add(self.regs.d());
                 self.start_indexed_compute(op, addr, post, 3, 2);
             }
+            // The address is always FFFF, whatever the register bits say.
+            0x0E | 0x1E => self.start_indexed_compute(op, 0xFFFF, post, 1, 5),
             _ => self.trap_illegal(post),
         }
     }
@@ -2403,6 +2579,8 @@ impl Mc6809 {
                 if matches!(reg, Reg16::X | Reg16::Y) {
                     self.regs.set_flag(FLAG_Z, addr == 0);
                 }
+                let [hi, lo] = addr.to_be_bytes();
+                self.leave_store_immediate_result(hi | lo);
                 self.start_internal_cycles(1);
             }
             IndexedOp::Load(op) => {
@@ -2854,7 +3032,7 @@ impl Mc6809 {
 
     fn schedule_stack_work(&mut self) {
         match self.stack_work {
-            StackWork::None => self.next_fetch(),
+            StackWork::None | StackWork::StoreImmediateFlags(_) => self.next_fetch(),
             StackWork::Push {
                 ptr,
                 bytes,
@@ -3031,6 +3209,9 @@ impl Mc6809 {
     fn alu_a(&mut self, op: Alu8Op, rhs: u8) {
         if let Some(value) = self.alu8(op, self.regs.a, rhs) {
             self.regs.a = value;
+            self.leave_store_immediate_flags(!value, false);
+        } else {
+            self.leave_store_immediate_flags(0, false);
         }
     }
 
@@ -3042,12 +3223,16 @@ impl Mc6809 {
 
     fn alu_d(&mut self, op: Alu16Op, rhs: u16) {
         let result = match op {
-            Alu16Op::Add => self.add16(self.regs.d(), rhs),
+            Alu16Op::Add | Alu16Op::TestAddD => self.add16(self.regs.d(), rhs),
+            Alu16Op::TestAddU => self.add16(self.regs.u | 0xFF00, rhs),
             Alu16Op::Sub => self.sub16(self.regs.d(), rhs),
         };
         let [hi, lo] = result.to_be_bytes();
-        self.regs.a = hi;
-        self.regs.b = lo;
+        if matches!(op, Alu16Op::Add | Alu16Op::Sub) {
+            self.regs.a = hi;
+            self.regs.b = lo;
+        }
+        self.leave_store_immediate_result(hi);
     }
 
     fn rmw8(&mut self, op: Rmw8Op, value: u8) -> Option<u8> {
@@ -3106,6 +3291,12 @@ impl Mc6809 {
                 self.set_nz8(result);
                 self.regs.set_flag(FLAG_V, value == 0x80);
                 Some(result)
+            }
+            Rmw8Op::Xnc if self.regs.flag(FLAG_C) => self.rmw8(Rmw8Op::Com, value),
+            Rmw8Op::Xnc => self.rmw8(Rmw8Op::Neg, value),
+            Rmw8Op::Xdec => {
+                self.regs.set_flag(FLAG_C, value != 0);
+                self.rmw8(Rmw8Op::Dec, value)
             }
             Rmw8Op::Inc => {
                 let result = value.wrapping_add(1);
@@ -3221,6 +3412,8 @@ impl Mc6809 {
         self.regs
             .set_flag(FLAG_V, ((lhs ^ rhs) & (lhs ^ result) & 0x8000) != 0);
         self.regs.set_flag(FLAG_C, lhs < rhs);
+        let [hi, _] = result.to_be_bytes();
+        self.leave_store_immediate_result(hi);
     }
 
     fn set_nz8(&mut self, value: u8) {
@@ -6217,8 +6410,9 @@ mod tests {
         assert!(cpu.pins().busy);
 
         let mut cpu = cpu_at(0x4000);
-        memory[0x4000] = 0x14; // illegal/undefined opcode in our diagnostic mode
-        run_cycle(&mut cpu, &mut memory);
+        memory[0x4000] = 0x10; // 10 8D still halts in our diagnostic mode
+        memory[0x4001] = 0x8D;
+        run_cycles(&mut cpu, &mut memory, 2);
         let pins = cpu.pins();
         assert_eq!(pins.bus_status, Mc6809BusStatus::HaltAcknowledge);
         assert!(pins.ba);
@@ -6302,7 +6496,7 @@ mod tests {
     #[test]
     fn phase_step_latches_read_data_on_falling_e() {
         let mut cpu = cpu_at(0x4000);
-        cpu.data_in = 0x14; // Undefined opcode if consumed before falling E.
+        cpu.data_in = 0x14; // HCF if consumed before falling E.
 
         cpu.tick_phase();
         assert_eq!(cpu.clock_phase(), Mc6809ClockPhase::EHigh);
@@ -6743,14 +6937,16 @@ mod tests {
         let mut cpu = Mc6809::new();
         cpu.regs.pc = 0x1234;
         cpu.sync = true;
-        cpu.data_in = 0x14;
+        cpu.data_in = 0x10;
+        cpu.tick();
+        cpu.data_in = 0x8D;
         cpu.tick();
 
         assert!(cpu.halt);
-        assert_eq!(cpu.addr, 0x1235);
+        assert_eq!(cpu.addr, 0x1236);
         assert!(cpu.rw);
         assert!(!cpu.sync);
-        assert_eq!(cpu.total_cycles, 1);
+        assert_eq!(cpu.total_cycles, 2);
     }
 
     #[test]
@@ -7048,6 +7244,9 @@ mod tests {
 
             let mut expected: Vec<_> = parts[2].split(',').map(String::from).collect();
             correct_reference_program_read(&mut expected, pc, bytes, &memory);
+            let mut expected_cc = parts[1][6..8].to_owned();
+            correct_undocumented_reference(&mut expected, &mut expected_cc, bytes);
+            let expected_registers = format!("{}{expected_cc}{}", &parts[1][..6], &parts[1][8..]);
             let mut trace = Vec::new();
             for _ in 0..expected.len() + 2 {
                 let (kind, byte) = if cpu.rw {
@@ -7073,12 +7272,11 @@ mod tests {
                 cpu.regs.s,
                 cpu.regs.pc
             );
-            if cpu.halt || registers != parts[1] || trace != expected {
+            if cpu.halt || registers != expected_registers || trace != expected {
                 mismatches.push(format!(
-                    "{}: got {registers} {}, want {} {}",
+                    "{}: got {registers} {}, want {expected_registers} {}",
                     parts[0],
                     trace.join(","),
-                    parts[1],
                     expected.join(",")
                 ));
             }
@@ -7087,7 +7285,7 @@ mod tests {
     }
 
     /// The reference idles in one cycle of the 16-bit offset, `D,R` and
-    /// extended indirect modes where the processor reads a program byte.
+    /// extended modes where the processor reads a program byte.
     ///
     /// Motorola's MC6809E data sheet (1984), figure 17 sheet 4, gives that
     /// cycle as `NNNN+4`. The captures checked by
@@ -7109,6 +7307,258 @@ mod tests {
             let addr = pc.wrapping_add(prefix as u16 + 4);
             assert!(expected[prefix + 4].starts_with("rffff"));
             expected[prefix + 4] = format!("r{addr:04x}{:02x}", memory[usize::from(addr)]);
+        }
+    }
+
+    /// Two places where the reference departs from measurements of hardware.
+    ///
+    /// XDEC's carry: David Banks ("Undocumented 6809 Behaviours") and David
+    /// Flamand ("The Comprehensive Document of 6809 Undocumented and Undefined
+    /// Behavior", 2022) both clear it only for a zero operand. The reference
+    /// does the opposite.
+    ///
+    /// Postbytes xE: both give five cycles more than `,R`. The reference takes
+    /// four.
+    fn correct_undocumented_reference(expected: &mut Vec<String>, cc: &mut String, bytes: &[u16]) {
+        if matches!(bytes[0], 0x0B | 0x6B | 0x7B) {
+            let value = u8::from_str_radix(cc, 16).expect("hex flags");
+            *cc = format!("{:02x}", value ^ FLAG_C);
+        }
+        let indexed = matches!(bytes[0], 0x30..=0x33 | 0x60..=0x6F | 0xA0..=0xAF | 0xE0..=0xEF);
+        if indexed && bytes[1] & 0x8F == 0x8E {
+            let idle = expected[3].clone();
+            assert!(idle.starts_with("rffff"));
+            expected.insert(3, idle);
+        }
+    }
+
+    #[test]
+    fn undocumented_opcodes_match_reference_and_hardware_records() {
+        // 02/62/72 XNC, 0B/6B/7B XDEC, 18, 38, 3E, 10 3E, 11 3E, the store
+        // immediates, XADDD, XADDU, 10 20, and the undocumented postbytes.
+        let rows = include_str!("../tests/data/undocumented-opcodes.txt");
+        assert_eq!(rows.lines().count(), 288);
+        let mismatches = reference_mismatches(rows);
+        assert!(
+            mismatches.is_empty(),
+            "{} rows differ; first: {:?}",
+            mismatches.len(),
+            mismatches.first()
+        );
+    }
+
+    /// Run one instruction and return its bus cycles and the CPU after it.
+    fn run_and_trace(bytes: &[u8], pc: u16) -> (Vec<(u16, bool, u8)>, Mc6809) {
+        let mut memory = [0x12; 0x10000];
+        for (addr, byte) in memory.iter_mut().enumerate() {
+            *byte = ((addr * 73) ^ (addr >> 8) ^ 0xA5) as u8;
+        }
+        for (offset, &byte) in bytes.iter().enumerate() {
+            memory[usize::from(pc) + offset] = byte;
+        }
+        let mut cpu = cpu_at(pc);
+        cpu.regs.a = 0x3C;
+        cpu.regs.b = 0x45;
+        cpu.regs.dp = 0x51;
+        cpu.regs.x = 0x6110;
+        cpu.regs.y = 0x7220;
+        cpu.regs.u = 0x8330;
+        cpu.regs.s = 0x9440;
+        let mut trace = Vec::new();
+        for _ in 0..40 {
+            let byte = if cpu.rw {
+                memory[usize::from(cpu.addr)]
+            } else {
+                cpu.data
+            };
+            trace.push((cpu.addr, cpu.rw, byte));
+            run_cycle(&mut cpu, &mut memory);
+            if cpu.halt || cpu.instruction_boundary() {
+                break;
+            }
+        }
+        (trace, cpu)
+    }
+
+    /// Opcodes that do something else after `prefix`, from Motorola's maps and
+    /// the undocumented ones David Banks lists.
+    fn redefined_by_prefix(prefix: u8, opcode: u8) -> bool {
+        let official = if prefix == 0x10 {
+            OFFICIAL_PREFIX_10_OPCODE_PAGE
+        } else {
+            OFFICIAL_PREFIX_11_OPCODE_PAGE
+        };
+        official.contains(&opcode)
+            || matches!(
+                opcode,
+                0x3E | 0x87 | 0x8F | 0xC3 | 0xC7 | 0xCF | 0xD3 | 0xE3 | 0xF3
+            )
+            || (prefix, opcode) == (0x10, 0x20)
+    }
+
+    #[test]
+    fn a_prefix_that_does_not_redefine_an_opcode_only_adds_a_cycle() {
+        // David Banks and David Flamand both measured this. Flamand gives
+        // 11 AF 84 as STX ,X in six cycles, and 10 11 AF 84 as STY in seven.
+        let mut checked = 0;
+        for prefix in [0x10, 0x11] {
+            for opcode in 0x00..=0xFF {
+                if matches!(opcode, 0x10 | 0x11 | 0x8D) {
+                    continue;
+                }
+                let operand = [0x84, 0x21, 0x43];
+                let tail = [&[opcode][..], &operand].concat();
+                let (single, single_cpu) = run_and_trace(&[&[prefix][..], &tail].concat(), 0x4001);
+                assert!(!single_cpu.halt, "{prefix:02X} {opcode:02X}");
+
+                if !redefined_by_prefix(prefix, opcode) {
+                    let (plain, plain_cpu) = run_and_trace(&tail, 0x4002);
+                    assert_eq!(single[0], (0x4001, true, prefix));
+                    assert_eq!(
+                        single[1..][..plain.len().min(39)],
+                        plain[..plain.len().min(39)]
+                    );
+                    assert_eq!(single_cpu.regs, plain_cpu.regs, "{prefix:02X} {opcode:02X}");
+                    checked += 1;
+                }
+
+                for second in [0x10, 0x11] {
+                    let (double, double_cpu) =
+                        run_and_trace(&[&[prefix, second][..], &tail].concat(), 0x4000);
+                    assert_eq!(double[0], (0x4000, true, prefix));
+                    assert_eq!(double[1], (0x4001, true, second));
+                    assert_eq!(
+                        double[2..][..single.len().min(39) - 1],
+                        single[1..single.len().min(39)],
+                        "{prefix:02X} {second:02X} {opcode:02X}"
+                    );
+                    assert_eq!(double_cpu.regs, single_cpu.regs);
+                }
+            }
+        }
+        assert_eq!(checked, 440);
+    }
+
+    #[test]
+    fn hcf_counts_through_memory_until_reset() {
+        for bytes in [&[0x14][..], &[0x15], &[0xCD], &[0x10, 0x14], &[0x11, 0xCD]] {
+            let mut memory = [0; 0x10000];
+            memory[0xFFF0..0xFFF0 + bytes.len()].copy_from_slice(bytes);
+            let mut cpu = cpu_at(0xFFF0);
+            cpu.regs.cc = 0;
+            run_cycles(&mut cpu, &mut memory, bytes.len());
+            cpu.irq = true;
+            cpu.firq = true;
+            cpu.nmi = true;
+            cpu.set_halt_input(true);
+            for step in 0..0x1_0100u32 {
+                let addr = 0xFFF0u16.wrapping_add((bytes.len() as u32 + step) as u16);
+                assert_eq!((cpu.addr, cpu.rw), (addr, true), "{bytes:02X?} step {step}");
+                assert!(!cpu.halt && !cpu.instruction_boundary());
+                run_cycle(&mut cpu, &mut memory);
+            }
+
+            memory[0xFFFE] = 0x40;
+            cpu.reset();
+            run_cycles(&mut cpu, &mut memory, 2);
+            assert!(cpu.instruction_boundary());
+            assert_eq!(cpu.addr, 0x4000);
+        }
+    }
+
+    #[test]
+    fn store_immediate_flags_follow_the_previous_instruction() {
+        // The groups in David Banks's "Undocumented 6809 Behaviours". Each row
+        // is a program, A and B before it, and the N, Z and V that 87 leaves.
+        const NONE: u8 = 0;
+        let rows: &[(&[u8], u8, u8, u8)] = &[
+            (&[0x12], 0, 0, FLAG_N),
+            (&[0xC6, 0x00], 0, 0, FLAG_N),    // LDB
+            (&[0xC1, 0x00], 0, 0, FLAG_N),    // CMPB
+            (&[0x5C], 0, 0, FLAG_N),          // INCB
+            (&[0x4F], 1, 0, FLAG_N),          // CLRA
+            (&[0x8E, 0, 0], 1, 0, FLAG_N),    // LDX
+            (&[0x85, 0xFF], 0x80, 0, FLAG_Z), // BITA
+            (&[0x81, 0x01], 0x80, 0, FLAG_Z), // CMPA
+            (&[0x86, 0x00], 1, 0, FLAG_Z),    // LDA
+            (&[0x86, 0x80], 1, 0, FLAG_N),
+            (&[0x96, 0x00], 1, 0, FLAG_Z),       // LDA direct
+            (&[0xCC, 0x00, 0xFF], 1, 0, FLAG_Z), // LDD
+            (&[0xCC, 0x7F, 0x00], 1, 0, NONE),
+            (&[0x8A, 0xFF], 1, 0, FLAG_Z),       // ORA
+            (&[0x8B, 0x01], 1, 0, FLAG_N),       // ADDA
+            (&[0x80, 0x01], 0x81, 0, NONE),      // SUBA
+            (&[0x4C], 0, 0, FLAG_Z),             // INCA
+            (&[0x4A], 1, 0, FLAG_N),             // DECA
+            (&[0x4D], 0x80, 0, FLAG_V),          // TSTA
+            (&[0x43], 0xFE, 0, FLAG_Z),          // COMA
+            (&[0x42], 0xFF, 0, FLAG_Z),          // XNCA
+            (&[0x4B], 0x02, 0, FLAG_Z),          // XDECA
+            (&[0x19], 0x01, 0, FLAG_Z),          // DAA
+            (&[0xC3, 0x01, 0x00], 0, 0, FLAG_Z), // ADDD
+            (&[0x83, 0x80, 0x00], 0, 0, FLAG_V), // SUBD
+            (&[0x1D], 0, 0x01, FLAG_Z),          // SEX
+            (&[0x1D], 0, 0x80, FLAG_V),
+            (&[0x10, 0x83, 0x01, 0x00], 2, 0, FLAG_Z), // CMPD
+            (&[0x10, 0xC3, 0x80, 0x00], 0, 0, FLAG_V), // XADDD
+            (&[0x11, 0xC3, 0x02, 0x01], 0, 0, FLAG_Z), // XADDU, U = 0000
+            (&[0x30, 0x8F, 0x01, 0x01], 0, 0, FLAG_Z), // LEAX
+            (&[0x32, 0x8F, 0x80, 0x00], 0, 0, FLAG_V), // LEAS
+        ];
+        for &(program, a, b, expected) in rows {
+            let mut memory = [0; 0x10000];
+            memory[0x4000..0x4000 + program.len()].copy_from_slice(program);
+            memory[0x4000 + program.len()] = 0x87;
+            let mut cpu = cpu_at(0x4000);
+            cpu.regs.a = a;
+            cpu.regs.b = b;
+            run_instruction_cycles(&mut cpu, &mut memory);
+            // The flags survive a save taken between the two instructions.
+            let saved = cpu.clone();
+            run_instruction_cycles(&mut cpu, &mut memory);
+            let nzv = cpu.regs.cc & (FLAG_N | FLAG_Z | FLAG_V);
+            assert_eq!(nzv, expected, "after {program:02X?}");
+
+            // X and U clear Z if their low byte is not zero, and always clear V.
+            for (opcode, low) in [(0x8F, 0x00), (0xCF, 0x00), (0x8F, 0x40), (0xCF, 0x40)] {
+                let mut cpu = saved.clone();
+                cpu.regs.x = low;
+                cpu.regs.u = low;
+                memory[0x4000 + program.len()] = opcode;
+                run_instruction_cycles(&mut cpu, &mut memory);
+                let mask = if low == 0 { FLAG_N | FLAG_Z } else { FLAG_N };
+                let nzv = cpu.regs.cc & (FLAG_N | FLAG_Z | FLAG_V);
+                assert_eq!(nzv, expected & mask, "{opcode:02X} after {program:02X?}");
+            }
+            memory[0x4000 + program.len()] = 0x87;
+
+            // A prefix removes the dependence.
+            let mut cpu = saved;
+            memory.copy_within(0x4000 + program.len()..0x4010, 0x4001 + program.len());
+            memory[0x4000 + program.len()] = 0x10;
+            run_instruction_cycles(&mut cpu, &mut memory);
+            let nzv = cpu.regs.cc & (FLAG_N | FLAG_Z | FLAG_V);
+            assert_eq!(nzv, FLAG_N, "10 87 after {program:02X?}");
+        }
+    }
+
+    #[test]
+    fn prefixed_store_immediates_write_the_low_byte_of_y_and_s() {
+        // The reference stores X and U here. David Banks and David Flamand
+        // both measured Y and S.
+        for (opcode, low) in [(0x8F, 0x20), (0xCF, 0x40)] {
+            let (trace, cpu) = run_and_trace(&[0x10, opcode, 0xAA, 0xBB], 0x4000);
+            assert_eq!(
+                trace,
+                [
+                    (0x4000, true, 0x10),
+                    (0x4001, true, opcode),
+                    (0x4002, true, 0xAA),
+                    (0x4003, false, low),
+                ]
+            );
+            assert_eq!(cpu.regs.pc, 0x4004);
+            assert_eq!(cpu.regs.cc & (FLAG_N | FLAG_Z | FLAG_V), FLAG_N);
         }
     }
 
@@ -7332,12 +7782,13 @@ mod tests {
     #[test]
     fn unknown_opcode_halts_for_bringup_visibility() {
         let mut cpu = cpu_at(0x4000);
-        cpu.data_in = 0x14;
-
+        cpu.data_in = 0x10;
+        cpu.tick();
+        cpu.data_in = 0x8D;
         cpu.tick();
 
         assert!(cpu.halt);
-        assert_eq!(cpu.regs.pc, 0x4001);
+        assert_eq!(cpu.regs.pc, 0x4002);
         assert!(!cpu.instruction_boundary());
     }
 
@@ -7709,44 +8160,37 @@ mod tests {
     }
 
     #[test]
-    fn opcode_pages_distinguish_documented_verified_and_unimplemented_slots() {
+    fn only_opcodes_without_settled_evidence_halt() {
         for opcode in 0x00..=0xFF {
-            if OFFICIAL_PRIMARY_OPCODE_PAGE.contains(&opcode)
-                || matches!(
-                    opcode,
-                    0x01 | 0x05
-                        | 0x1B
-                        | 0x41
-                        | 0x42
-                        | 0x45
-                        | 0x4B
-                        | 0x4E
-                        | 0x51
-                        | 0x52
-                        | 0x55
-                        | 0x5B
-                        | 0x5E
-                        | 0x61
-                        | 0x65
-                        | 0x71
-                        | 0x75
-                )
-            {
-                assert_primary_opcode_slot_dispatches(opcode);
-            } else {
-                assert_opcode_traps(&[opcode], format_args!("primary ${opcode:02X}"));
+            if matches!(opcode, 0x14 | 0x15 | 0xCD) {
+                continue; // HCF runs until reset and has a test of its own.
             }
-
-            if OFFICIAL_PREFIX_10_OPCODE_PAGE.contains(&opcode) {
-                assert_opcode_dispatches(&[0x10, opcode], format_args!("10 ${opcode:02X}"));
-            } else {
-                assert_opcode_traps(&[0x10, opcode], format_args!("10 ${opcode:02X}"));
+            assert_primary_opcode_slot_dispatches(opcode);
+            for prefix in [0x10, 0x11] {
+                match opcode {
+                    // A longer chain of prefixes needs an opcode to end it.
+                    0x10 | 0x11 => assert_opcode_dispatches(
+                        &[prefix, opcode, 0x12],
+                        format_args!("{prefix:02X} {opcode:02X} 12"),
+                    ),
+                    0x8D => assert_opcode_traps(
+                        &[prefix, opcode],
+                        format_args!("{prefix:02X} {opcode:02X}"),
+                    ),
+                    _ => assert_opcode_dispatches(
+                        &[prefix, opcode],
+                        format_args!("{prefix:02X} {opcode:02X}"),
+                    ),
+                }
             }
+        }
 
-            if OFFICIAL_PREFIX_11_OPCODE_PAGE.contains(&opcode) {
-                assert_opcode_dispatches(&[0x11, opcode], format_args!("11 ${opcode:02X}"));
+        for postbyte in 0x80..=0xFF {
+            let label = format_args!("LDA postbyte ${postbyte:02X}");
+            if postbyte & 0x0F == 0x0A {
+                assert_opcode_traps(&[0xA6, postbyte], label);
             } else {
-                assert_opcode_traps(&[0x11, opcode], format_args!("11 ${opcode:02X}"));
+                assert_opcode_dispatches(&[0xA6, postbyte], label);
             }
         }
     }
