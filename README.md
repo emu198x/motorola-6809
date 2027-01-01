@@ -21,9 +21,12 @@ Computer is the other machine the crate is written for.
   consumes read data on falling E.
 - **Pins:** address, data, R/W, BA, BS, LIC, `AVMA`, BUSY, HALT and TSC,
   read through `pins()`.
-- **Undocumented behaviour:** five inherent and six memory opcode aliases,
-  mixed-width `TFR` and `EXG`, the discarded reads of register instructions, DAA's
-  overflow flag, and the accumulator operations XNC, XDEC and XCLR.
+- **Undocumented behaviour:** every undocumented opcode on all three pages
+  except two, and every undocumented indexed postbyte except eight, which
+  [still halt](#not-modelled). That includes the aliases, XNC, XDEC and XCLR,
+  HCF's test mode, the interrupts at `3E`, the store immediates and repeated
+  prefixes. Mixed-width `TFR` and `EXG`, the discarded reads of register
+  instructions and DAA's overflow flag follow real hardware too.
 
 The CPU owns no bus. The caller supplies memory between ticks and reads the
 pins. State is public and serialisable so machine snapshots can use it.
@@ -77,6 +80,8 @@ each fixture.
 | Mixed-width `TFR` and `EXG`, 800 cases | XRoar's `EXG`/`TFR` code; the observations in Ciaran Anscomb's Dragon article and Tim Lindner's CoCo 2B experiment |
 | Five inherent opcode aliases, 480 bus traces | XRoar's full CPU core; David Banks's hardware-validated record of undocumented 6809 behaviour |
 | Six memory opcode aliases and the documented forms they copy, 112 bus traces | XRoar's full CPU core; David Banks's record |
+| Other undocumented opcodes and indexed postbytes, 288 bus traces | David Banks's record; David Flamand's "The Comprehensive Document of 6809 Undocumented and Undefined Behavior" (2022), which he determined by experiment; XRoar's full CPU core, with the exceptions below |
+| Prefixes, HCF, and the flags of the store immediates | David Banks's record and David Flamand's document. XRoar does not model these in full |
 | Discarded reads of 32 register instructions, 3,072 traces | XRoar's full CPU core |
 | DAA result and flags, 65,536 cases | XRoar's full CPU core, and the published hardware rule for the overflow flag |
 | Accumulator operations XNC, XDEC and XCLR | XRoar's full CPU core, except XDEC's carry, which follows the published hardware rule, MAME and 6809Decoder |
@@ -117,9 +122,16 @@ These are places where I don't know that the crate is right.
   XRoar gives three, with an extra read at `$FFFF`. The crate follows
   Motorola, and the notes say MAME and 6809Decoder corroborate it. The
   XRoar rows are excluded from the register-read fixture.
-- **The carry flag of `XDEC`.** XRoar sets it opposite to the published
-  hardware rule. The crate follows the published rule, and the test checks
-  that bit on its own.
+- **Where XRoar differs from the hardware records.** The crate follows the
+  records, and each has a test. XRoar sets `XDEC`'s carry the other way round,
+  takes one cycle fewer for postbytes `xE`, stores X and U instead of Y and S
+  for `10 8F` and `10 CF`, does nothing for some prefixed opcodes, and does not
+  count through memory after HCF.
+- **Flags after `3E`.** Banks says it leaves F and I alone. Flamand says it
+  sets them. The crate follows Banks, whose record notes the point explicitly.
+- **Idle cycles in the undocumented postbytes.** The records give the address
+  and the number of cycles. The order of the discarded accesses comes from
+  XRoar, and for the extended postbyte `8F` from Motorola's `[address]` mode.
 - **Mixed-width `TFR` and `EXG` on real hardware.** The behaviour comes
   from two published observations, one on a Dragon and one on a CoCo 2B.
   The notes say these are not a survey of manufacturers or revisions, and
@@ -129,16 +141,19 @@ These are places where I don't know that the crate is right.
 
 ## Not modelled
 
-- **Illegal and unimplemented opcodes.** An opcode the crate does not implement halts the
-  CPU as a diagnostic, in place of the behaviour of real hardware. The issue
-  says some undocumented slots are exact aliases, others have side effects
-  or enter a test mode, and none should become a universal `NOP`.
-  ([emu198x#130](https://github.com/emu198x/emu198x/issues/130))
-- **Prefix behaviour, other non-alias operations, HCF bus activity and
-  unresolved indexed postbytes.** The issue lists them as open.
-  ([emu198x#130](https://github.com/emu198x/emu198x/issues/130))
-- **Memory variants and prefixes of the accumulator operations.** The notes
-  say these are outside that fixture.
+These halt the CPU as a diagnostic, in place of what real hardware does.
+The evidence does not settle them, and a guess would hide the gap.
+([emu198x#130](https://github.com/emu198x/emu198x/issues/130))
+
+- **`10 8D` and `11 8D`.** Flamand describes `10 8D` as an `LBRA` whose result
+  depends on the opcode it lands on, and is sometimes unpredictable. Banks's
+  general rule makes both a `BSR`. XRoar treats both as `LBRA`.
+- **Postbytes `8A`, `9A`, `AA`, `BA`, `CA`, `DA`, `EA` and `FA`.** Flamand
+  gives the address, the change to A and the cycle count, but not which cycle
+  holds the extra read he describes. XRoar uses a different address.
+
+One other gap does not halt. `TFR` and `EXG` leave the destination alone when
+the source is an undefined register. Flamand measured `$FF` or `$FFFF`.
 
 ## Reporting a difference from real hardware
 

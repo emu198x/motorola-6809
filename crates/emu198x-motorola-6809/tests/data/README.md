@@ -137,3 +137,24 @@ instruction. Nine short sequences from them are a test of their own.
 reference: `SWI`, `SWI2` and `SWI3`, each with four register sets. The captures
 above contain seven `SWI2` instructions. Every one of their 20 cycles matches,
 and the capture test checks the first.
+
+## Undocumented opcodes and postbytes
+
+`undocumented-opcodes.txt` holds 288 rows in the same format, from the same
+reference: XNC and XDEC in memory, 18, 38, 3E, 10 3E, 11 3E, the store
+immediates, XADDD, XADDU, 10 20, and postbytes x7, xE, 8F and its copies, x0
+and x2 with indirection, and BF, DF and FF.
+
+The behaviour comes from two records made on real processors:
+
+- [David Banks, "Undocumented 6809 Behaviours"](https://github.com/hoglet67/6809Decoder/wiki/Undocumented-6809-Behaviours),
+  6809Decoder wiki.
+- [David Flamand, "The Comprehensive Document of 6809 Undocumented and Undefined Behavior"](https://gitlab.com/dfffffff/6809_undoc),
+  version 1.0, 2022.
+
+The reference departs from both in two ways that reach these rows: XDEC's carry
+is inverted, and postbytes xE take one cycle too few. The test corrects each by
+name before comparing, and the fixture keeps the reference's own output.
+10 8F and 10 CF are not in the fixture, because the reference stores the wrong
+registers. They, HCF, the prefix rule and the store immediates' flags are
+tested against the two records directly.
