@@ -2001,9 +2001,12 @@ impl Mc6809 {
                 self.rw = true;
                 self.sync = false;
             }
-            CpuState::ReadVectorLo { hi, .. } => {
+            CpuState::ReadVectorLo { vector, hi } => {
                 self.regs.pc = u16::from_be_bytes([hi, self.data_in]);
-                self.next_fetch();
+                match vector {
+                    Vector::Swi | Vector::Swi2 | Vector::Swi3 => self.start_internal_cycles(1),
+                    Vector::Firq | Vector::Irq | Vector::Nmi => self.next_fetch(),
+                }
             }
             CpuState::IllegalOpcode(_) => {
                 self.halt = true;
@@ -2089,13 +2092,15 @@ impl Mc6809 {
         );
     }
 
+    /// Read and discard the next program byte, idle, then stack every register.
     fn start_software_interrupt(&mut self, vector: Vector) {
         self.regs.set_flag(FLAG_E, true);
-        self.start_stack_push(
+        self.prepare_stack_push(
             StackPointer::S,
             0xFF,
-            AfterStack::ReadVectorAfterInternal { vector, cycles: 4 },
+            AfterStack::ReadVectorAfterInternal { vector, cycles: 1 },
         );
+        self.read_next(CpuState::StackOpInternal { remaining: 2 });
     }
 
     fn apply_interrupt_pre_stack_flags(&mut self, vector: Vector) {
@@ -6200,7 +6205,7 @@ mod tests {
         memory[0xFFFA] = 0x45;
         memory[0xFFFB] = 0x00;
         cpu.regs.s = 0x8000;
-        for _ in 0..17 {
+        for _ in 0..16 {
             run_cycle(&mut cpu, &mut memory);
         }
         assert_eq!(
@@ -6493,7 +6498,7 @@ mod tests {
         let mut cpu = cpu_at(0x4000);
         cpu.regs.s = 0x8000;
 
-        for _ in 0..17 {
+        for _ in 0..16 {
             run_cycle(&mut cpu, &mut memory);
         }
 
@@ -7086,7 +7091,7 @@ mod tests {
     ///
     /// Motorola's MC6809E data sheet (1984), figure 17 sheet 4, gives that
     /// cycle as `NNNN+4`. The captures checked by
-    /// [`memory_instructions_match_a_real_processor`] show the same read for
+    /// [`instructions_match_a_real_processor`] show the same read for
     /// the first two modes.
     fn correct_reference_program_read(
         expected: &mut [String],
@@ -7121,6 +7126,19 @@ mod tests {
     }
 
     #[test]
+    fn software_interrupts_match_full_reference_bus_traces() {
+        let rows = include_str!("../tests/data/software-interrupts.txt");
+        assert_eq!(rows.lines().count(), 12);
+        let mismatches = reference_mismatches(rows);
+        assert!(
+            mismatches.is_empty(),
+            "{} rows differ; first: {:?}",
+            mismatches.len(),
+            mismatches.first()
+        );
+    }
+
+    #[test]
     fn neg_and_lsr_memory_aliases_match_full_reference_bus_traces() {
         // David Banks's hardware-validated record of undocumented 6809
         // behaviour: 01, 61 and 71 are exact aliases of NEG, and 05, 65 and 75
@@ -7137,7 +7155,7 @@ mod tests {
     }
 
     #[test]
-    fn memory_instructions_match_a_real_processor() {
+    fn instructions_match_a_real_processor() {
         // Bus cycles of a 6809 in a Positron 9000, captured with a logic
         // analyser and published with David Banks's 6809Decoder in 2022
         // (test/positron, posiBootF105 and posiBootDA15). Each row is the
@@ -7146,7 +7164,36 @@ mod tests {
         type Capture = (&'static str, fn(&mut Registers), &'static [Cycle]);
         const R: bool = true;
         const W: bool = false;
-        let captures: [Capture; 9] = [
+        let captures: [Capture; 10] = [
+            (
+                "SWI2",
+                |regs| {
+                    (regs.x, regs.y, regs.u, regs.s) = (0xA900, 0x8600, 0xAAF4, 0xAAE6);
+                    (regs.b, regs.cc) = (0x82, 0);
+                },
+                &[
+                    (0xDA15, 0x10, R),
+                    (0xDA16, 0x3F, R),
+                    (0xDA17, 0x40, R),
+                    (0xFFFF, 0xF6, R),
+                    (0xAAE5, 0x17, W),
+                    (0xAAE4, 0xDA, W),
+                    (0xAAE3, 0xF4, W),
+                    (0xAAE2, 0xAA, W),
+                    (0xAAE1, 0x00, W),
+                    (0xAAE0, 0x86, W),
+                    (0xAADF, 0x00, W),
+                    (0xAADE, 0xA9, W),
+                    (0xAADD, 0x00, W),
+                    (0xAADC, 0x82, W),
+                    (0xAADB, 0x00, W),
+                    (0xAADA, 0x80, W),
+                    (0xFFFF, 0xF6, R),
+                    (0xFFF4, 0xFF, R),
+                    (0xFFF5, 0x54, R),
+                    (0xFFFF, 0xF6, R),
+                ],
+            ),
             (
                 "INC B,X",
                 |regs| (regs.x, regs.b) = (0x0100, 0x02),
@@ -7549,6 +7596,12 @@ mod tests {
             for (cycle, entry) in trace.iter().enumerate().skip(bytes.len()) {
                 if spec.byte_count == OfficialByteCount::Indexed && cycle == bytes.len() {
                     // `,X` reads and discards the byte after its postbyte.
+                    assert_eq!(entry.addr, 0x4000 + bytes.len() as u16);
+                    assert!(entry.rw && !entry.sync);
+                    continue;
+                }
+                if spec.opcode == 0x3F && cycle == bytes.len() {
+                    // SWI, SWI2 and SWI3 discard the next program byte.
                     assert_eq!(entry.addr, 0x4000 + bytes.len() as u16);
                     assert!(entry.rw && !entry.sync);
                     continue;

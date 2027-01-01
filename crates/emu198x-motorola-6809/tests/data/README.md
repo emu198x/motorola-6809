@@ -130,3 +130,10 @@ the reference's own output.
 in a Positron 9000, published with David Banks's 6809Decoder in 2022, settle
 the first two modes in the data sheet's favour. They hold no `[address]`
 instruction. Nine short sequences from them are a test of their own.
+
+## Software interrupt bus cycles
+
+`software-interrupts.txt` holds 12 rows in the same format, from the same
+reference: `SWI`, `SWI2` and `SWI3`, each with four register sets. The captures
+above contain seven `SWI2` instructions. Every one of their 20 cycles matches,
+and the capture test checks the first.
