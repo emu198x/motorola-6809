@@ -821,9 +821,11 @@ impl Mc6809 {
                 self.regs.pc = self.regs.pc.wrapping_add(1);
                 self.sync = false;
                 match opcode {
-                    0x00 => self.read_next(CpuState::ReadDirectRmwOperand(Rmw8Op::Neg)),
+                    // The low opcode bit is ignored in NEG (00/01) and LSR
+                    // (04/05), in every addressing mode.
+                    0x00 | 0x01 => self.read_next(CpuState::ReadDirectRmwOperand(Rmw8Op::Neg)),
                     0x03 => self.read_next(CpuState::ReadDirectRmwOperand(Rmw8Op::Com)),
-                    0x04 => self.read_next(CpuState::ReadDirectRmwOperand(Rmw8Op::Lsr)),
+                    0x04 | 0x05 => self.read_next(CpuState::ReadDirectRmwOperand(Rmw8Op::Lsr)),
                     0x06 => self.read_next(CpuState::ReadDirectRmwOperand(Rmw8Op::Ror)),
                     0x07 => self.read_next(CpuState::ReadDirectRmwOperand(Rmw8Op::Asr)),
                     0x08 => self.read_next(CpuState::ReadDirectRmwOperand(Rmw8Op::Asl)),
@@ -1062,13 +1064,13 @@ impl Mc6809 {
                         self.clear_b();
                         self.read_next(CpuState::ClrBInternal);
                     }
-                    0x60 => {
+                    0x60 | 0x61 => {
                         self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Rmw(Rmw8Op::Neg)))
                     }
                     0x63 => {
                         self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Rmw(Rmw8Op::Com)))
                     }
-                    0x64 => {
+                    0x64 | 0x65 => {
                         self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Rmw(Rmw8Op::Lsr)))
                     }
                     0x66 => {
@@ -1096,9 +1098,13 @@ impl Mc6809 {
                     0x6F => {
                         self.read_next(CpuState::ReadIndexedPostbyte(IndexedOp::Rmw(Rmw8Op::Clr)))
                     }
-                    0x70 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Rmw(Rmw8Op::Neg))),
+                    0x70 | 0x71 => {
+                        self.read_next(CpuState::ReadExtendedHi(ExtOp::Rmw(Rmw8Op::Neg)))
+                    }
                     0x73 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Rmw(Rmw8Op::Com))),
-                    0x74 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Rmw(Rmw8Op::Lsr))),
+                    0x74 | 0x75 => {
+                        self.read_next(CpuState::ReadExtendedHi(ExtOp::Rmw(Rmw8Op::Lsr)))
+                    }
                     0x76 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Rmw(Rmw8Op::Ror))),
                     0x77 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Rmw(Rmw8Op::Asr))),
                     0x78 => self.read_next(CpuState::ReadExtendedHi(ExtOp::Rmw(Rmw8Op::Asl))),
@@ -6206,7 +6212,7 @@ mod tests {
         assert!(cpu.pins().busy);
 
         let mut cpu = cpu_at(0x4000);
-        memory[0x4000] = 0x01; // illegal/undefined opcode in our diagnostic mode
+        memory[0x4000] = 0x14; // illegal/undefined opcode in our diagnostic mode
         run_cycle(&mut cpu, &mut memory);
         let pins = cpu.pins();
         assert_eq!(pins.bus_status, Mc6809BusStatus::HaltAcknowledge);
@@ -6291,7 +6297,7 @@ mod tests {
     #[test]
     fn phase_step_latches_read_data_on_falling_e() {
         let mut cpu = cpu_at(0x4000);
-        cpu.data_in = 0x01; // Undefined opcode if consumed before falling E.
+        cpu.data_in = 0x14; // Undefined opcode if consumed before falling E.
 
         cpu.tick_phase();
         assert_eq!(cpu.clock_phase(), Mc6809ClockPhase::EHigh);
@@ -6732,7 +6738,7 @@ mod tests {
         let mut cpu = Mc6809::new();
         cpu.regs.pc = 0x1234;
         cpu.sync = true;
-        cpu.data_in = 0x01;
+        cpu.data_in = 0x14;
         cpu.tick();
 
         assert!(cpu.halt);
@@ -7115,6 +7121,22 @@ mod tests {
     }
 
     #[test]
+    fn neg_and_lsr_memory_aliases_match_full_reference_bus_traces() {
+        // David Banks's hardware-validated record of undocumented 6809
+        // behaviour: 01, 61 and 71 are exact aliases of NEG, and 05, 65 and 75
+        // of LSR.
+        let rows = include_str!("../tests/data/memory-aliases.txt");
+        assert_eq!(rows.lines().count(), 112);
+        let mismatches = reference_mismatches(rows);
+        assert!(
+            mismatches.is_empty(),
+            "{} rows differ; first: {:?}",
+            mismatches.len(),
+            mismatches.first()
+        );
+    }
+
+    #[test]
     fn memory_instructions_match_a_real_processor() {
         // Bus cycles of a 6809 in a Positron 9000, captured with a logic
         // analyser and published with David Banks's 6809Decoder in 2022
@@ -7263,7 +7285,7 @@ mod tests {
     #[test]
     fn unknown_opcode_halts_for_bringup_visibility() {
         let mut cpu = cpu_at(0x4000);
-        cpu.data_in = 0x01;
+        cpu.data_in = 0x14;
 
         cpu.tick();
 
@@ -7639,7 +7661,22 @@ mod tests {
             if OFFICIAL_PRIMARY_OPCODE_PAGE.contains(&opcode)
                 || matches!(
                     opcode,
-                    0x1B | 0x41 | 0x42 | 0x45 | 0x4B | 0x4E | 0x51 | 0x52 | 0x55 | 0x5B | 0x5E
+                    0x01 | 0x05
+                        | 0x1B
+                        | 0x41
+                        | 0x42
+                        | 0x45
+                        | 0x4B
+                        | 0x4E
+                        | 0x51
+                        | 0x52
+                        | 0x55
+                        | 0x5B
+                        | 0x5E
+                        | 0x61
+                        | 0x65
+                        | 0x71
+                        | 0x75
                 )
             {
                 assert_primary_opcode_slot_dispatches(opcode);
