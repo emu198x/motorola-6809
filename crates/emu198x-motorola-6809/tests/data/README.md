@@ -115,6 +115,11 @@ address, in direct, extended and every documented indexed mode, on pages 1 to
 afterwards, then every bus cycle as `r` or `w`, address and byte. Memory starts
 as `(addr * 73) ^ (addr >> 8) ^ A5`.
 
+`memory-aliases.txt` has the same format. It holds 112 rows for the undocumented
+opcodes 01, 05, 61, 65, 71 and 75, beside the `NEG` and `LSR` they copy. The
+aliasing is in
+[David Banks's hardware-validated record](https://github.com/hoglet67/6809Decoder/wiki/Undocumented-6809-Behaviours).
+
 The reference departs from Motorola's MC6809E data sheet (1984), figure 17
 sheet 4, in one cycle of three indexed modes: 16-bit offset, `D,R` and
 `[address]`. It idles at `FFFF` where the data sheet reads the program byte at

@@ -21,8 +21,8 @@ Computer is the other machine the crate is written for.
   consumes read data on falling E.
 - **Pins:** address, data, R/W, BA, BS, LIC, `AVMA`, BUSY, HALT and TSC,
   read through `pins()`.
-- **Undocumented behaviour:** five inherent opcode aliases, mixed-width
-  `TFR` and `EXG`, the discarded reads of register instructions, DAA's
+- **Undocumented behaviour:** five inherent and six memory opcode aliases,
+  mixed-width `TFR` and `EXG`, the discarded reads of register instructions, DAA's
   overflow flag, and the accumulator operations XNC, XDEC and XCLR.
 
 The CPU owns no bus. The caller supplies memory between ticks and reads the
@@ -76,6 +76,7 @@ each fixture.
 | Official opcode timing and instruction bytes | Motorola's MC6809E opcode timing tables. A source comment says the fixtures are small and are expanded as the matrix is transcribed |
 | Mixed-width `TFR` and `EXG`, 800 cases | XRoar's `EXG`/`TFR` code; the observations in Ciaran Anscomb's Dragon article and Tim Lindner's CoCo 2B experiment |
 | Five inherent opcode aliases, 480 bus traces | XRoar's full CPU core; David Banks's hardware-validated record of undocumented 6809 behaviour |
+| Six memory opcode aliases and the documented forms they copy, 112 bus traces | XRoar's full CPU core; David Banks's record |
 | Discarded reads of 32 register instructions, 3,072 traces | XRoar's full CPU core |
 | DAA result and flags, 65,536 cases | XRoar's full CPU core, and the published hardware rule for the overflow flag |
 | Accumulator operations XNC, XDEC and XCLR | XRoar's full CPU core, except XDEC's carry, which follows the published hardware rule, MAME and 6809Decoder |
@@ -131,9 +132,6 @@ These are places where I don't know that the crate is right.
   CPU as a diagnostic, in place of the behaviour of real hardware. The issue
   says some undocumented slots are exact aliases, others have side effects
   or enter a test mode, and none should become a universal `NOP`.
-  ([emu198x#130](https://github.com/emu198x/emu198x/issues/130))
-- **Six memory opcode aliases.** The memory forms of the `NEG` and `LSR`
-  aliases still halt after one cycle.
   ([emu198x#130](https://github.com/emu198x/emu198x/issues/130))
 - **Prefix behaviour, other non-alias operations, HCF bus activity and
   unresolved indexed postbytes.** The issue lists them as open.
