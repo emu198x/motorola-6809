@@ -79,26 +79,24 @@ each fixture.
 | Discarded reads of 32 register instructions, 3,072 traces | XRoar's full CPU core |
 | DAA result and flags, 65,536 cases | XRoar's full CPU core, and the published hardware rule for the overflow flag |
 | Accumulator operations XNC, XDEC and XCLR | XRoar's full CPU core, except XDEC's carry, which follows the published hardware rule, MAME and 6809Decoder |
+| Bus cycles of every documented memory, `LEA`, `JMP` and `JSR` instruction, in every documented addressing mode | XRoar's full CPU core; Motorola's MC6809E data sheet (1984), figure 17; nine instructions from logic-analyser captures of a real 6809, published with David Banks's 6809Decoder |
 | Interrupt sampling, HALT, TSC, SYNC, CWAI, other instruction behaviour | No source named in the tests |
 
-No test here compares the crate with a trace captured from a real MC6809.
-The notes record that no new physical measurement was made.
+One test compares bus cycles with a trace captured from a real 6809, in a
+Positron 9000. The notes record that I made no new physical measurement.
 
 ## Known accuracy bugs
 
 Every Emu198x chip shares one issue tracker, in the
 [emulator's repository](https://github.com/emu198x/emu198x/issues?q=is%3Aissue%20is%3Aopen%20label%3Achip%3Amotorola-6809),
 where this chip's issues carry the `chip:motorola-6809` label. This list was
-last checked against it on 10 December 2026.
+last checked against it on 1 January 2027.
 
-- **Writes in read-modify-write instructions land too early.** A diagnostic
-  against XRoar found the right final values and cycle counts but wrong bus
-  placement. Memory `NEG` and `LSR` writes occur two cycles early, with idle
-  cycles padded after the write. Across 96,800 indexed read-modify-write
-  cases, all 88,000 writes occur exactly two cycles early. The same
-  diagnostic found wrong bus placement in all 528 documented controls.
-  The proposed fix advances the Dragon snapshot version, and awaits
-  approval.
+- **Stack, call, return and software interrupt cycles are in the wrong
+  order.** `PSHS`, `PULS`, `PSHU`, `PULU`, `BSR`, `LBSR`, `RTS`, `RTI`, `CWAI`
+  and the `SWI` family take the right number of cycles and leave the right
+  registers, but their discarded reads and idle cycles are misplaced.
+  `TSTA` and `TSTB` idle where the processor reads the next program byte.
   ([emu198x#130](https://github.com/emu198x/emu198x/issues/130))
 
 ## Uncertainties
@@ -109,6 +107,10 @@ These are places where I don't know that the crate is right.
   issue says XRoar has limits of its own, including HCF bus activity, so
   agreement with it is not proof of hardware behaviour.
   ([emu198x#130](https://github.com/emu198x/emu198x/issues/130))
+- **Discarded reads in three indexed modes.** With a 16-bit offset, `D,R` and
+  `[address]`, Motorola's data sheet shows a read of a program byte where
+  XRoar shows an idle cycle. The crate follows Motorola. The captures agree
+  with Motorola for the first two, and hold no example of the third.
 - **`TSTA` and `TSTB` timing.** Motorola's opcode map gives two cycles.
   XRoar gives three, with an extra read at `$FFFF`. The crate follows
   Motorola, and the notes say MAME and 6809Decoder corroborate it. The

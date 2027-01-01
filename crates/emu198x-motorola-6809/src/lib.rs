@@ -139,6 +139,26 @@ enum CpuState {
     },
     IllegalOpcode(u8),
     ReadDirectJsrOperand,
+    // Saves record a state by its position in this list, so a new one goes at
+    // the end.
+    /// Working out an indexed address, before any pointer or operand access.
+    IndexedCompute {
+        op: IndexedOp,
+        addr: u16,
+        indirect: bool,
+        program_reads: u8,
+        idle: u8,
+    },
+    /// The idle cycles between a read-modify-write instruction's read and its
+    /// write.
+    RmwModify {
+        addr: u16,
+        value: u8,
+        remaining: u8,
+    },
+    /// JSR's discarded read of the subroutine's first byte.
+    JsrReadTarget(u16),
+    JsrIdle(u16),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -770,8 +790,7 @@ impl Mc6809 {
                 CpuState::ReadImm16Hi(_)
                     | CpuState::ReadMem16Hi { .. }
                     | CpuState::ReadRmwValue { .. }
-                    | CpuState::WriteValue
-                    | CpuState::WriteValueThenInternal { .. }
+                    | CpuState::RmwModify { .. }
                     | CpuState::Write16Lo { .. }
                     | CpuState::ReadVectorHi(_)
             )
@@ -1640,11 +1659,7 @@ impl Mc6809 {
                 self.regs.pc = self.regs.pc.wrapping_add(1);
                 self.resolve_indexed_postbyte(op, post);
             }
-            CpuState::ReadIndexedOffset8 {
-                op,
-                post,
-                extra_cycles,
-            } => {
+            CpuState::ReadIndexedOffset8 { op, post, .. } => {
                 let offset = self.data_in as i8;
                 self.regs.pc = self.regs.pc.wrapping_add(1);
                 let low5 = Self::indexed_low5(post);
@@ -1654,11 +1669,7 @@ impl Mc6809 {
                     self.index_base(post)
                 };
                 let addr = base.wrapping_add_signed(i16::from(offset));
-                if matches!(low5, 0x18 | 0x1C) {
-                    self.start_indexed_indirect(op, addr, extra_cycles);
-                } else {
-                    self.start_indexed_effective_address(op, addr, extra_cycles);
-                }
+                self.start_indexed_compute(op, addr, post, 0, 1);
             }
             CpuState::ReadIndexedOffset16Hi {
                 op,
@@ -1674,29 +1685,39 @@ impl Mc6809 {
                     extra_cycles,
                 });
             }
-            CpuState::ReadIndexedOffset16Lo {
-                op,
-                post,
-                hi,
-                extra_cycles,
-            } => {
+            CpuState::ReadIndexedOffset16Lo { op, post, hi, .. } => {
                 let offset = u16::from_be_bytes([hi, self.data_in]);
                 self.regs.pc = self.regs.pc.wrapping_add(1);
-                let low5 = Self::indexed_low5(post);
-                let base = if low5 == 0x0D || low5 == 0x1D {
-                    self.regs.pc
+                match Self::indexed_low5(post) & 0x0F {
+                    0x0D => {
+                        let addr = self.regs.pc.wrapping_add(offset);
+                        self.start_indexed_compute(op, addr, post, 1, 3);
+                    }
+                    0x0F => self.start_indexed_compute(op, offset, post, 1, 0),
+                    _ => {
+                        let addr = self.index_base(post).wrapping_add(offset);
+                        self.start_indexed_compute(op, addr, post, 1, 2);
+                    }
+                }
+            }
+            CpuState::IndexedCompute {
+                op,
+                addr,
+                indirect,
+                program_reads,
+                idle,
+            } => {
+                if program_reads > 0 {
+                    self.addr = self.addr.wrapping_add(1);
+                    self.state = CpuState::IndexedCompute {
+                        op,
+                        addr,
+                        indirect,
+                        program_reads: program_reads - 1,
+                        idle,
+                    };
                 } else {
-                    self.index_base(post)
-                };
-                let addr = if low5 == 0x1F {
-                    offset
-                } else {
-                    base.wrapping_add(offset)
-                };
-                if matches!(low5, 0x19 | 0x1D | 0x1F) {
-                    self.start_indexed_indirect(op, addr, extra_cycles);
-                } else {
-                    self.start_indexed_effective_address(op, addr, extra_cycles);
+                    self.continue_indexed_compute(op, addr, indirect, idle);
                 }
             }
             CpuState::ReadIndexedIndirectHi {
@@ -1720,7 +1741,12 @@ impl Mc6809 {
                 extra_cycles,
             } => {
                 let addr = u16::from_be_bytes([hi, self.data_in]);
-                self.start_indexed_effective_address(op, addr, extra_cycles);
+                self.state = CpuState::IndexedExtra {
+                    op,
+                    addr,
+                    remaining: extra_cycles,
+                };
+                self.start_dummy_access();
             }
             CpuState::IndexedExtra {
                 op,
@@ -1728,7 +1754,7 @@ impl Mc6809 {
                 remaining,
             } => {
                 if remaining <= 1 {
-                    self.apply_indexed_effective_address(op, addr);
+                    self.access_effective_address(op, addr);
                 } else {
                     self.state = CpuState::IndexedExtra {
                         op,
@@ -1743,63 +1769,47 @@ impl Mc6809 {
                 self.regs.pc = self.regs.pc.wrapping_add(1);
                 self.start_stack_op(op, mask);
             }
-            CpuState::ReadDirectRmwOperand(op) => {
-                let addr = u16::from_be_bytes([self.regs.dp, self.data_in]);
-                self.regs.pc = self.regs.pc.wrapping_add(1);
-                self.prepare_rmw(op, addr, Self::rmw_post_cycles(op));
-            }
+            CpuState::ReadDirectRmwOperand(op) => self.direct_address(IndexedOp::Rmw(op)),
             CpuState::ReadDirectJmpOperand => {
                 self.regs.pc = u16::from_be_bytes([self.regs.dp, self.data_in]);
                 self.start_internal_cycles(1);
             }
-            CpuState::ReadDirectJsrOperand => {
-                let addr = u16::from_be_bytes([self.regs.dp, self.data_in]);
-                self.regs.pc = self.regs.pc.wrapping_add(1);
-                self.prepare_push_word(
-                    self.regs.pc,
-                    AfterPush::SetPcAfterInternal {
-                        pc: addr,
-                        cycles: 3,
-                    },
-                );
-            }
-            CpuState::ReadDirectOperand(op) => {
-                let addr = u16::from_be_bytes([self.regs.dp, self.data_in]);
-                self.regs.pc = self.regs.pc.wrapping_add(1);
-                self.state = CpuState::ReadDirectValue(op);
-                self.addr = addr;
-                self.rw = true;
-                self.sync = false;
-            }
-            CpuState::ReadDirectOperand16(op) => {
-                let addr = u16::from_be_bytes([self.regs.dp, self.data_in]);
-                self.regs.pc = self.regs.pc.wrapping_add(1);
-                self.prepare_read16(op, addr);
-            }
-            CpuState::ReadDirectValue(op) => {
-                self.load_mem8(op, self.data_in);
-                self.start_internal_cycles(1);
-            }
+            CpuState::ReadDirectJsrOperand => self.direct_address(IndexedOp::Jsr),
+            CpuState::ReadDirectOperand(op) => self.direct_address(IndexedOp::Load(op)),
+            CpuState::ReadDirectOperand16(op) => self.direct_address(IndexedOp::Load16(op)),
             CpuState::ReadRmwValue {
                 op,
                 addr,
                 post_cycles,
             } => match self.rmw8(op, self.data_in) {
                 Some(value) => {
-                    self.state = if post_cycles == 0 {
-                        CpuState::WriteValue
-                    } else {
-                        CpuState::WriteValueThenInternal {
-                            cycles: post_cycles,
-                        }
+                    self.state = CpuState::RmwModify {
+                        addr,
+                        value,
+                        remaining: post_cycles,
                     };
-                    self.addr = addr;
-                    self.data = value;
-                    self.rw = false;
-                    self.sync = false;
+                    self.start_dummy_access();
                 }
                 None => self.start_internal_cycles(post_cycles),
             },
+            CpuState::RmwModify {
+                addr,
+                value,
+                remaining,
+            } => {
+                if remaining <= 1 {
+                    self.state = CpuState::WriteValue;
+                    self.addr = addr;
+                    self.data = value;
+                    self.rw = false;
+                } else {
+                    self.state = CpuState::RmwModify {
+                        addr,
+                        value,
+                        remaining: remaining - 1,
+                    };
+                }
+            }
             CpuState::ReadMem16Hi { op, addr } => {
                 let hi = self.data_in;
                 self.state = CpuState::ReadMem16Lo { op, hi };
@@ -1810,8 +1820,8 @@ impl Mc6809 {
             CpuState::ReadMem16Lo { op, hi } => {
                 let value = u16::from_be_bytes([hi, self.data_in]);
                 let post_cycles = match op {
-                    Mem16Op::Load(_) => 1,
-                    Mem16Op::Compare(_) | Mem16Op::AluD(_) => 2,
+                    Mem16Op::Load(_) => 0,
+                    Mem16Op::Compare(_) | Mem16Op::AluD(_) => 1,
                 };
                 self.load_mem16(op, value);
                 self.start_internal_cycles(post_cycles);
@@ -1824,47 +1834,36 @@ impl Mc6809 {
             CpuState::ReadExtendedLo { op, hi } => {
                 let addr = u16::from_be_bytes([hi, self.data_in]);
                 self.regs.pc = self.regs.pc.wrapping_add(1);
-                match op {
-                    ExtOp::Load(op) => {
-                        self.state = CpuState::ReadExtendedValue(op);
-                        self.addr = addr;
-                        self.rw = true;
-                        self.sync = false;
-                    }
-                    ExtOp::Store(op) => self.prepare_store(op, addr, 1),
-                    ExtOp::Rmw(op) => self.prepare_rmw(op, addr, Self::rmw_post_cycles(op)),
-                    ExtOp::Load16(op) => self.prepare_read16(op, addr),
-                    ExtOp::Store16(op) => self.prepare_store16(op, addr, 1),
-                    ExtOp::Jmp => {
-                        self.regs.pc = addr;
-                        self.start_internal_cycles(1);
-                    }
-                    ExtOp::Jsr => self.prepare_push_word(
-                        self.regs.pc,
-                        AfterPush::SetPcAfterInternal {
-                            pc: addr,
-                            cycles: 3,
-                        },
-                    ),
-                }
+                let op = match op {
+                    ExtOp::Load(op) => IndexedOp::Load(op),
+                    ExtOp::Store(op) => IndexedOp::Store(op),
+                    ExtOp::Rmw(op) => IndexedOp::Rmw(op),
+                    ExtOp::Load16(op) => IndexedOp::Load16(op),
+                    ExtOp::Store16(op) => IndexedOp::Store16(op),
+                    ExtOp::Jmp => IndexedOp::Jmp,
+                    ExtOp::Jsr => IndexedOp::Jsr,
+                };
+                self.start_settled_address(op, addr);
             }
-            CpuState::ReadExtendedValue(op) => {
+            CpuState::JsrReadTarget(target) => {
+                self.state = CpuState::JsrIdle(target);
+                self.start_dummy_access();
+            }
+            CpuState::JsrIdle(target) => {
+                self.prepare_push_word(self.regs.pc, AfterPush::SetPc(target));
+            }
+            // Version 0.1.1 and earlier read direct operands through a state of
+            // their own, which a save may still hold.
+            CpuState::ReadDirectValue(op) | CpuState::ReadExtendedValue(op) => {
                 self.load_mem8(op, self.data_in);
-                self.start_internal_cycles(1);
+                self.next_fetch();
             }
-            CpuState::WriteDirectOperand(op) => {
-                let addr = u16::from_be_bytes([self.regs.dp, self.data_in]);
-                self.regs.pc = self.regs.pc.wrapping_add(1);
-                self.prepare_store(op, addr, 1);
-            }
-            CpuState::WriteDirectOperand16(op) => {
-                let addr = u16::from_be_bytes([self.regs.dp, self.data_in]);
-                self.regs.pc = self.regs.pc.wrapping_add(1);
-                self.prepare_store16(op, addr, 1);
-            }
+            CpuState::WriteDirectOperand(op) => self.direct_address(IndexedOp::Store(op)),
+            CpuState::WriteDirectOperand16(op) => self.direct_address(IndexedOp::Store16(op)),
             CpuState::WriteValue => {
                 self.next_fetch();
             }
+            // Only a save from version 0.1.1 or earlier holds this state.
             CpuState::WriteValueThenInternal { cycles } => {
                 self.start_internal_cycles(cycles);
             }
@@ -2257,162 +2256,136 @@ impl Mc6809 {
         }
     }
 
+    /// Work out an indexed address from its postbyte.
+    ///
+    /// The cycles are those of Motorola's MC6809E data sheet (1984), figure 17
+    /// sheet 4. Program bytes are read and discarded first: one in most modes,
+    /// three for `D,R`, none for an 8-bit offset. Idle cycles follow, and only
+    /// then does the CPU read a pointer or reach the operand.
     fn resolve_indexed_postbyte(&mut self, op: IndexedOp, post: u8) {
+        let base = self.index_base(post);
         if post & 0x80 == 0 {
             let offset = if post & 0x10 != 0 {
                 i16::from((post | 0xE0) as i8)
             } else {
                 i16::from((post & 0x1F) as i8)
             };
-            let addr = self.index_base(post).wrapping_add_signed(offset);
-            self.start_indexed_effective_address(op, addr, 1);
+            // Bit 4 is the offset's sign here, so this is never indirect.
+            self.start_indexed_compute(op, base.wrapping_add_signed(offset), 0, 1, 1);
             return;
         }
 
         match Self::indexed_low5(post) {
             0x00 => {
-                let addr = self.index_base(post);
-                self.set_index_base(post, addr.wrapping_add(1));
-                self.start_indexed_effective_address(op, addr, 2);
+                self.set_index_base(post, base.wrapping_add(1));
+                self.start_indexed_compute(op, base, post, 1, 2);
             }
-            0x01 => {
-                let addr = self.index_base(post);
-                self.set_index_base(post, addr.wrapping_add(2));
-                self.start_indexed_effective_address(op, addr, 3);
+            0x01 | 0x11 => {
+                self.set_index_base(post, base.wrapping_add(2));
+                self.start_indexed_compute(op, base, post, 1, 3);
             }
             0x02 => {
-                let addr = self.index_base(post).wrapping_sub(1);
+                let addr = base.wrapping_sub(1);
                 self.set_index_base(post, addr);
-                self.start_indexed_effective_address(op, addr, 2);
+                self.start_indexed_compute(op, addr, post, 1, 2);
             }
-            0x03 => {
-                let addr = self.index_base(post).wrapping_sub(2);
+            0x03 | 0x13 => {
+                let addr = base.wrapping_sub(2);
                 self.set_index_base(post, addr);
-                self.start_indexed_effective_address(op, addr, 3);
+                self.start_indexed_compute(op, addr, post, 1, 3);
             }
-            0x04 => self.start_indexed_effective_address(op, self.index_base(post), 0),
-            0x05 => {
-                let offset = i16::from(self.regs.b as i8);
-                self.start_indexed_effective_address(
-                    op,
-                    self.index_base(post).wrapping_add_signed(offset),
-                    1,
-                );
+            0x04 | 0x14 => self.start_indexed_compute(op, base, post, 1, 0),
+            0x05 | 0x15 => {
+                let addr = base.wrapping_add_signed(i16::from(self.regs.b as i8));
+                self.start_indexed_compute(op, addr, post, 1, 1);
             }
-            0x06 => {
-                let offset = i16::from(self.regs.a as i8);
-                self.start_indexed_effective_address(
-                    op,
-                    self.index_base(post).wrapping_add_signed(offset),
-                    1,
-                );
+            0x06 | 0x16 => {
+                let addr = base.wrapping_add_signed(i16::from(self.regs.a as i8));
+                self.start_indexed_compute(op, addr, post, 1, 1);
             }
-            0x08 | 0x0C => self.read_next(CpuState::ReadIndexedOffset8 {
+            0x08 | 0x0C | 0x18 | 0x1C => self.read_next(CpuState::ReadIndexedOffset8 {
                 op,
                 post,
                 extra_cycles: 0,
             }),
-            0x09 => self.read_next(CpuState::ReadIndexedOffset16Hi {
+            0x09 | 0x0D | 0x19 | 0x1D | 0x1F => self.read_next(CpuState::ReadIndexedOffset16Hi {
                 op,
                 post,
-                extra_cycles: 2,
+                extra_cycles: 0,
             }),
-            0x0D => self.read_next(CpuState::ReadIndexedOffset16Hi {
-                op,
-                post,
-                extra_cycles: 3,
-            }),
-            0x0B => self.start_indexed_effective_address(
-                op,
-                self.index_base(post).wrapping_add(self.regs.d()),
-                4,
-            ),
-            0x11 => {
-                let ptr = self.index_base(post);
-                self.set_index_base(post, ptr.wrapping_add(2));
-                self.start_indexed_indirect(op, ptr, 4);
+            0x0B | 0x1B => {
+                let addr = base.wrapping_add(self.regs.d());
+                self.start_indexed_compute(op, addr, post, 3, 2);
             }
-            0x13 => {
-                let ptr = self.index_base(post).wrapping_sub(2);
-                self.set_index_base(post, ptr);
-                self.start_indexed_indirect(op, ptr, 4);
-            }
-            0x14 => self.start_indexed_indirect(op, self.index_base(post), 1),
-            0x15 => {
-                let offset = i16::from(self.regs.b as i8);
-                self.start_indexed_indirect(
-                    op,
-                    self.index_base(post).wrapping_add_signed(offset),
-                    2,
-                );
-            }
-            0x16 => {
-                let offset = i16::from(self.regs.a as i8);
-                self.start_indexed_indirect(
-                    op,
-                    self.index_base(post).wrapping_add_signed(offset),
-                    2,
-                );
-            }
-            0x18 | 0x1C => self.read_next(CpuState::ReadIndexedOffset8 {
-                op,
-                post,
-                extra_cycles: 1,
-            }),
-            0x19 => self.read_next(CpuState::ReadIndexedOffset16Hi {
-                op,
-                post,
-                extra_cycles: 3,
-            }),
-            0x1D => self.read_next(CpuState::ReadIndexedOffset16Hi {
-                op,
-                post,
-                extra_cycles: 4,
-            }),
-            0x1F => self.read_next(CpuState::ReadIndexedOffset16Hi {
-                op,
-                post,
-                extra_cycles: 1,
-            }),
-            0x1B => self.start_indexed_indirect(
-                op,
-                self.index_base(post).wrapping_add(self.regs.d()),
-                5,
-            ),
             _ => self.trap_illegal(post),
         }
     }
 
-    fn start_indexed_indirect(&mut self, op: IndexedOp, ptr: u16, extra_cycles: u8) {
-        self.state = CpuState::ReadIndexedIndirectHi {
-            op,
-            ptr,
-            extra_cycles,
-        };
-        self.addr = ptr;
-        self.rw = true;
-        self.sync = false;
-    }
-
-    fn start_indexed_effective_address(&mut self, op: IndexedOp, addr: u16, extra_cycles: u8) {
-        let extra_cycles = if matches!(op, IndexedOp::Lea(_)) {
-            extra_cycles.saturating_add(1)
-        } else {
-            extra_cycles
-        };
-        if extra_cycles == 0 {
-            self.apply_indexed_effective_address(op, addr);
-        } else {
-            self.state = CpuState::IndexedExtra {
+    /// Spend the cycles an indexed mode needs once its address is known.
+    fn start_indexed_compute(
+        &mut self,
+        op: IndexedOp,
+        addr: u16,
+        post: u8,
+        program_reads: u8,
+        idle: u8,
+    ) {
+        let indirect = post & 0x10 != 0;
+        if program_reads > 0 {
+            self.read_next(CpuState::IndexedCompute {
                 op,
                 addr,
-                remaining: extra_cycles,
-            };
-            self.start_dummy_access();
+                indirect,
+                program_reads: program_reads - 1,
+                idle,
+            });
+        } else {
+            self.continue_indexed_compute(op, addr, indirect, idle);
         }
     }
 
-    fn apply_indexed_effective_address(&mut self, op: IndexedOp, addr: u16) {
+    fn continue_indexed_compute(&mut self, op: IndexedOp, addr: u16, indirect: bool, idle: u8) {
+        if idle > 0 {
+            self.state = CpuState::IndexedCompute {
+                op,
+                addr,
+                indirect,
+                program_reads: 0,
+                idle: idle - 1,
+            };
+            self.start_dummy_access();
+        } else if indirect {
+            self.state = CpuState::ReadIndexedIndirectHi {
+                op,
+                ptr: addr,
+                extra_cycles: 1,
+            };
+            self.addr = addr;
+            self.rw = true;
+            self.sync = false;
+        } else {
+            self.access_effective_address(op, addr);
+        }
+    }
+
+    fn direct_address(&mut self, op: IndexedOp) {
+        let addr = u16::from_be_bytes([self.regs.dp, self.data_in]);
+        self.regs.pc = self.regs.pc.wrapping_add(1);
+        self.start_settled_address(op, addr);
+    }
+
+    /// Spend the idle cycle that separates the last address byte from the
+    /// operand.
+    fn start_settled_address(&mut self, op: IndexedOp, addr: u16) {
+        self.state = CpuState::IndexedExtra {
+            op,
+            addr,
+            remaining: 1,
+        };
+        self.start_dummy_access();
+    }
+
+    fn access_effective_address(&mut self, op: IndexedOp, addr: u16) {
         match op {
             IndexedOp::Lea(reg) => {
                 self.set_reg16(reg, addr);
@@ -2427,21 +2400,20 @@ impl Mc6809 {
                 self.rw = true;
                 self.sync = false;
             }
-            IndexedOp::Store(op) => self.prepare_store(op, addr, 1),
+            IndexedOp::Store(op) => self.prepare_store(op, addr),
             IndexedOp::Rmw(op) => self.prepare_rmw(op, addr, Self::rmw_post_cycles(op)),
             IndexedOp::Load16(op) => self.prepare_read16(op, addr),
-            IndexedOp::Store16(op) => self.prepare_store16(op, addr, 1),
+            IndexedOp::Store16(op) => self.prepare_store16(op, addr),
             IndexedOp::Jmp => {
                 self.regs.pc = addr;
-                self.start_internal_cycles(1);
+                self.next_fetch();
             }
-            IndexedOp::Jsr => self.prepare_push_word(
-                self.regs.pc,
-                AfterPush::SetPcAfterInternal {
-                    pc: addr,
-                    cycles: 3,
-                },
-            ),
+            IndexedOp::Jsr => {
+                self.state = CpuState::JsrReadTarget(addr);
+                self.addr = addr;
+                self.rw = true;
+                self.sync = false;
+            }
         }
     }
 
@@ -2651,23 +2623,18 @@ impl Mc6809 {
         }
     }
 
+    /// Idle cycles after the read: one before the write, or two that end TST.
     const fn rmw_post_cycles(op: Rmw8Op) -> u8 {
-        if matches!(op, Rmw8Op::Tst) { 3 } else { 2 }
+        if matches!(op, Rmw8Op::Tst) { 2 } else { 1 }
     }
 
-    fn prepare_store(&mut self, op: Store8Op, addr: u16, post_cycles: u8) {
+    fn prepare_store(&mut self, op: Store8Op, addr: u16) {
         let value = match op {
             Store8Op::Sta => self.regs.a,
             Store8Op::Stb => self.regs.b,
         };
         self.set_load_flags8(value);
-        self.state = if post_cycles == 0 {
-            CpuState::WriteValue
-        } else {
-            CpuState::WriteValueThenInternal {
-                cycles: post_cycles,
-            }
-        };
+        self.state = CpuState::WriteValue;
         self.addr = addr;
         self.data = value;
         self.rw = false;
@@ -2692,12 +2659,12 @@ impl Mc6809 {
         self.sync = false;
     }
 
-    fn prepare_store16(&mut self, op: Store16Op, addr: u16, post_cycles: u8) {
+    fn prepare_store16(&mut self, op: Store16Op, addr: u16) {
         let Store16Op::Store(reg) = op;
         let value = self.read_word_reg(reg);
         let [hi, lo] = value.to_be_bytes();
         self.set_load_flags16(value);
-        self.state = CpuState::Write16Lo { lo, post_cycles };
+        self.state = CpuState::Write16Lo { lo, post_cycles: 0 };
         self.addr = addr;
         self.data = hi;
         self.rw = false;
@@ -6494,11 +6461,21 @@ mod tests {
         let mut cpu = cpu_at(0x4000);
         cpu.regs.dp = 0x12;
 
-        run_cycles(&mut cpu, &mut memory, 2);
-        assert!(cpu.pins().busy, "RMW read cycle should assert BUSY");
+        // Motorola's MC6809E data sheet (1984): BUSY is high for the read and
+        // modify cycles, so another processor cannot take the bus before the
+        // write.
+        run_cycles(&mut cpu, &mut memory, 3);
+        assert_eq!((cpu.pins().addr, cpu.pins().busy), (0x1234, true), "read");
 
         run_cycle(&mut cpu, &mut memory);
-        assert!(cpu.pins().busy, "RMW write cycle should assert BUSY");
+        assert_eq!((cpu.pins().addr, cpu.pins().busy), (0xFFFF, true), "modify");
+
+        run_cycle(&mut cpu, &mut memory);
+        assert_eq!(
+            (cpu.pins().addr, cpu.pins().rw, cpu.pins().busy),
+            (0x1234, false, false),
+            "write"
+        );
     }
 
     #[test]
@@ -7026,6 +7003,263 @@ mod tests {
         assert_eq!(mismatches, 0, "first mismatch: {first_mismatch:?}");
     }
 
+    /// Run one instruction per row of a reference fixture and list the rows
+    /// whose registers or bus cycles differ.
+    ///
+    /// A row holds `PC A B CC DP X Y U S` and the instruction's bytes, the
+    /// registers afterwards, and every bus cycle as `r` or `w`, address, byte.
+    fn reference_mismatches(rows: &str) -> Vec<String> {
+        let blank: Vec<u8> = (0..0x10000u32)
+            .map(|addr| ((addr * 73) ^ (addr >> 8) ^ 0xA5) as u8)
+            .collect();
+        let mut mismatches = Vec::new();
+        for row in rows.lines() {
+            let parts: Vec<_> = row.split('|').collect();
+            assert_eq!(parts.len(), 3, "{row}");
+            let input: Vec<_> = parts[0]
+                .split_whitespace()
+                .map(|field| u16::from_str_radix(field, 16).expect("hex input"))
+                .collect();
+            let (pc, bytes) = (input[0], &input[9..]);
+            let mut memory: [u8; 0x10000] = blank.clone().try_into().expect("64 KiB");
+            for (offset, &byte) in bytes.iter().enumerate() {
+                memory[usize::from(pc.wrapping_add(offset as u16))] = byte as u8;
+            }
+            let mut cpu = cpu_at(pc);
+            cpu.regs.a = input[1] as u8;
+            cpu.regs.b = input[2] as u8;
+            cpu.regs.cc = input[3] as u8;
+            cpu.regs.dp = input[4] as u8;
+            cpu.regs.x = input[5];
+            cpu.regs.y = input[6];
+            cpu.regs.u = input[7];
+            cpu.regs.s = input[8];
+
+            let mut expected: Vec<_> = parts[2].split(',').map(String::from).collect();
+            correct_reference_program_read(&mut expected, pc, bytes, &memory);
+            let mut trace = Vec::new();
+            for _ in 0..expected.len() + 2 {
+                let (kind, byte) = if cpu.rw {
+                    ('r', memory[usize::from(cpu.addr)])
+                } else {
+                    ('w', cpu.data)
+                };
+                trace.push(format!("{kind}{:04x}{byte:02x}", cpu.addr));
+                run_cycle(&mut cpu, &mut memory);
+                if cpu.halt || cpu.instruction_boundary() {
+                    break;
+                }
+            }
+            let registers = format!(
+                "{:02x} {:02x} {:02x} {:02x} {:04x} {:04x} {:04x} {:04x} {:04x}",
+                cpu.regs.a,
+                cpu.regs.b,
+                cpu.regs.cc,
+                cpu.regs.dp,
+                cpu.regs.x,
+                cpu.regs.y,
+                cpu.regs.u,
+                cpu.regs.s,
+                cpu.regs.pc
+            );
+            if cpu.halt || registers != parts[1] || trace != expected {
+                mismatches.push(format!(
+                    "{}: got {registers} {}, want {} {}",
+                    parts[0],
+                    trace.join(","),
+                    parts[1],
+                    expected.join(",")
+                ));
+            }
+        }
+        mismatches
+    }
+
+    /// The reference idles in one cycle of the 16-bit offset, `D,R` and
+    /// extended indirect modes where the processor reads a program byte.
+    ///
+    /// Motorola's MC6809E data sheet (1984), figure 17 sheet 4, gives that
+    /// cycle as `NNNN+4`. The captures checked by
+    /// [`memory_instructions_match_a_real_processor`] show the same read for
+    /// the first two modes.
+    fn correct_reference_program_read(
+        expected: &mut [String],
+        pc: u16,
+        bytes: &[u16],
+        memory: &[u8; 0x10000],
+    ) {
+        let prefix = usize::from(matches!(bytes[0], 0x10 | 0x11));
+        let indexed =
+            matches!(bytes[prefix], 0x30..=0x33 | 0x60..=0x6F | 0xA0..=0xAF | 0xE0..=0xEF);
+        if indexed
+            && bytes[prefix + 1] & 0x80 != 0
+            && matches!(bytes[prefix + 1] & 0x0F, 9 | 11 | 15)
+        {
+            let addr = pc.wrapping_add(prefix as u16 + 4);
+            assert!(expected[prefix + 4].starts_with("rffff"));
+            expected[prefix + 4] = format!("r{addr:04x}{:02x}", memory[usize::from(addr)]);
+        }
+    }
+
+    #[test]
+    fn memory_instructions_match_full_reference_bus_traces() {
+        let rows = include_str!("../tests/data/memory-bus.txt");
+        assert_eq!(rows.lines().count(), 1_552);
+        let mismatches = reference_mismatches(rows);
+        assert!(
+            mismatches.is_empty(),
+            "{} rows differ; first: {:?}",
+            mismatches.len(),
+            mismatches.first()
+        );
+    }
+
+    #[test]
+    fn memory_instructions_match_a_real_processor() {
+        // Bus cycles of a 6809 in a Positron 9000, captured with a logic
+        // analyser and published with David Banks's 6809Decoder in 2022
+        // (test/positron, posiBootF105 and posiBootDA15). Each row is the
+        // registers the instruction uses, then address, byte and R/W.
+        type Cycle = (u16, u8, bool);
+        type Capture = (&'static str, fn(&mut Registers), &'static [Cycle]);
+        const R: bool = true;
+        const W: bool = false;
+        let captures: [Capture; 9] = [
+            (
+                "INC B,X",
+                |regs| (regs.x, regs.b) = (0x0100, 0x02),
+                &[
+                    (0xFD95, 0x6C, R),
+                    (0xFD96, 0x85, R),
+                    (0xFD97, 0xDA, R),
+                    (0xFFFF, 0xF6, R),
+                    (0x0102, 0x00, R),
+                    (0xFFFF, 0xF6, R),
+                    (0x0102, 0x01, W),
+                ],
+            ),
+            (
+                "CLR $FFCA",
+                |_| {},
+                &[
+                    (0xF3BB, 0x7F, R),
+                    (0xF3BC, 0xFF, R),
+                    (0xF3BD, 0xCA, R),
+                    (0xFFFF, 0xF6, R),
+                    (0xFFCA, 0x02, R),
+                    (0xFFFF, 0xF6, R),
+                    (0xFFCA, 0x00, W),
+                ],
+            ),
+            (
+                "TST ,Y",
+                |regs| regs.y = 0xAE40,
+                &[
+                    (0xDCFA, 0x6D, R),
+                    (0xDCFB, 0xA4, R),
+                    (0xDCFC, 0x26, R),
+                    (0xAE40, 0x01, R),
+                    (0xFFFF, 0xF6, R),
+                    (0xFFFF, 0xF6, R),
+                ],
+            ),
+            (
+                "STX D,U",
+                |regs| regs.x = 0xF44D,
+                &[
+                    (0xF431, 0xAF, R),
+                    (0xF432, 0xCB, R),
+                    (0xF433, 0x25, R),
+                    (0xF434, 0x04, R),
+                    (0xF435, 0xDC, R),
+                    (0xFFFF, 0xF6, R),
+                    (0xFFFF, 0xF6, R),
+                    (0x0000, 0xF4, W),
+                    (0x0001, 0x4D, W),
+                ],
+            ),
+            (
+                "LDX $00FE,Y",
+                |regs| regs.y = 0x0500,
+                &[
+                    (0xF3F9, 0xAE, R),
+                    (0xF3FA, 0xA9, R),
+                    (0xF3FB, 0x00, R),
+                    (0xF3FC, 0xFE, R),
+                    (0xF3FD, 0x20, R),
+                    (0xFFFF, 0xF6, R),
+                    (0xFFFF, 0xF6, R),
+                    (0x05FE, 0xB5, R),
+                    (0x05FF, 0xCA, R),
+                ],
+            ),
+            (
+                "JMP [-$10,X]",
+                |regs| regs.x = 0x00F4,
+                &[
+                    (0xF335, 0x6E, R),
+                    (0xF336, 0x98, R),
+                    (0xF337, 0xF0, R),
+                    (0xFFFF, 0xF6, R),
+                    (0x00E4, 0xF3, R),
+                    (0x00E5, 0xE1, R),
+                    (0xFFFF, 0xF6, R),
+                ],
+            ),
+            (
+                "JSR ,X",
+                |regs| (regs.x, regs.s) = (0xFD3D, 0xAAD6),
+                &[
+                    (0xF40B, 0xAD, R),
+                    (0xF40C, 0x84, R),
+                    (0xF40D, 0x35, R),
+                    (0xFD3D, 0xAE, R),
+                    (0xFFFF, 0xF6, R),
+                    (0xAAD5, 0x0D, W),
+                    (0xAAD4, 0xF4, W),
+                ],
+            ),
+            (
+                "STA $FFCB",
+                |regs| regs.a = 0x80,
+                &[
+                    (0xFF64, 0xB7, R),
+                    (0xFF65, 0xFF, R),
+                    (0xFF66, 0xCB, R),
+                    (0xFFFF, 0xF6, R),
+                    (0xFFCB, 0x80, W),
+                ],
+            ),
+            (
+                "ADDD 4,U",
+                |regs| regs.u = 0x87F4,
+                &[
+                    (0xB9AF, 0xE3, R),
+                    (0xB9B0, 0x44, R),
+                    (0xB9B1, 0x25, R),
+                    (0xFFFF, 0xF6, R),
+                    (0x87F8, 0x01, R),
+                    (0x87F9, 0xEC, R),
+                    (0xFFFF, 0xF6, R),
+                ],
+            ),
+        ];
+        for (name, set_registers, cycles) in captures {
+            let mut cpu = cpu_at(cycles[0].0);
+            set_registers(&mut cpu.regs);
+            for (cycle, &(addr, byte, rw)) in cycles.iter().enumerate() {
+                assert_eq!((cpu.addr, cpu.rw), (addr, rw), "{name} cycle {cycle}");
+                if rw {
+                    cpu.data_in = byte;
+                } else {
+                    assert_eq!(cpu.data, byte, "{name} cycle {cycle} write");
+                }
+                cpu.tick();
+            }
+            assert!(cpu.instruction_boundary(), "{name} should have ended");
+        }
+    }
+
     #[test]
     fn unknown_opcode_halts_for_bringup_visibility() {
         let mut cpu = cpu_at(0x4000);
@@ -7291,6 +7525,12 @@ mod tests {
 
             let forbidden_pc_window = 0x4000 + bytes.len() as u16..0x4000 + bytes.len() as u16 + 4;
             for (cycle, entry) in trace.iter().enumerate().skip(bytes.len()) {
+                if spec.byte_count == OfficialByteCount::Indexed && cycle == bytes.len() {
+                    // `,X` reads and discards the byte after its postbyte.
+                    assert_eq!(entry.addr, 0x4000 + bytes.len() as u16);
+                    assert!(entry.rw && !entry.sync);
+                    continue;
+                }
                 if spec.page == OpcodePage::Primary
                     && matches!(
                         spec.opcode,
@@ -7357,7 +7597,10 @@ mod tests {
 
             let trace = collect_pin_trace_until_boundary_or_wait_or_halt(&mut cpu, &mut memory);
 
-            for entry in trace.iter().skip(bytes.len()) {
+            let modifies_memory = spec.page == OpcodePage::Primary
+                && matches!(spec.opcode >> 4, 0x0 | 0x6 | 0x7)
+                && !matches!(spec.opcode & 0x0F, 0x0D | 0x0E);
+            for (cycle, entry) in trace.iter().enumerate().skip(bytes.len()) {
                 if entry.addr != 0xFFFF || entry.bus_status != Mc6809BusStatus::Normal {
                     continue;
                 }
@@ -7371,9 +7614,12 @@ mod tests {
                     entry.avma,
                     "{spec:?} dummy cycle should assert AVMA: {entry:?}"
                 );
-                assert!(
-                    !entry.busy,
-                    "{spec:?} dummy cycle should not assert BUSY: {entry:?}"
+                // Only the modify cycle, just before the write, holds the bus.
+                let modify_cycle =
+                    modifies_memory && trace.get(cycle + 1).is_some_and(|next| !next.rw);
+                assert_eq!(
+                    entry.busy, modify_cycle,
+                    "{spec:?} dummy cycle BUSY: {entry:?}"
                 );
                 assert!(
                     !entry.lic,
