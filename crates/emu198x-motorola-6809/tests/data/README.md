@@ -105,3 +105,23 @@ is unchecked. Deliberately reversing that carry makes 393,216 runs fail.
 [Wrapper, provenance and red/green evidence](https://github.com/emu198x/docs/blob/04b92ec/plans/2026-10-11-6809-undocumented-accumulators.md)
 retain the reference exception and original output rather than silently changing
 it. Memory variants and prefixes are outside this fixture.
+
+## Memory instruction bus cycles
+
+`memory-bus.txt` holds 1,552 instructions run on the unchanged full XRoar core
+at the revision above: every documented instruction that forms an effective
+address, in direct, extended and every documented indexed mode, on pages 1 to
+3. A row is `PC A B CC DP X Y U S` and the instruction bytes, the registers
+afterwards, then every bus cycle as `r` or `w`, address and byte. Memory starts
+as `(addr * 73) ^ (addr >> 8) ^ A5`.
+
+The reference departs from Motorola's MC6809E data sheet (1984), figure 17
+sheet 4, in one cycle of three indexed modes: 16-bit offset, `D,R` and
+`[address]`. It idles at `FFFF` where the data sheet reads the program byte at
+`NNNN+4`. The test replaces that one cycle before comparing. The fixture keeps
+the reference's own output.
+
+[Captures of a real 6809](https://github.com/hoglet67/6809Decoder/tree/master/test/positron)
+in a Positron 9000, published with David Banks's 6809Decoder in 2022, settle
+the first two modes in the data sheet's favour. They hold no `[address]`
+instruction. Nine short sequences from them are a test of their own.
