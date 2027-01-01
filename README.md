@@ -81,6 +81,7 @@ each fixture.
 | DAA result and flags, 65,536 cases | XRoar's full CPU core, and the published hardware rule for the overflow flag |
 | Accumulator operations XNC, XDEC and XCLR | XRoar's full CPU core, except XDEC's carry, which follows the published hardware rule, MAME and 6809Decoder |
 | Bus cycles of every documented memory, `LEA`, `JMP` and `JSR` instruction, in every documented addressing mode | XRoar's full CPU core; Motorola's MC6809E data sheet (1984), figure 17; nine instructions from logic-analyser captures of a real 6809, published with David Banks's 6809Decoder |
+| Bus cycles of `SWI`, `SWI2` and `SWI3` | XRoar's full CPU core; for `SWI2`, the same captures of a real 6809 |
 | Interrupt sampling, HALT, TSC, SYNC, CWAI, other instruction behaviour | No source named in the tests |
 
 One test compares bus cycles with a trace captured from a real 6809, in a
@@ -93,10 +94,10 @@ Every Emu198x chip shares one issue tracker, in the
 where this chip's issues carry the `chip:motorola-6809` label. This list was
 last checked against it on 1 January 2027.
 
-- **Stack, call, return and software interrupt cycles are in the wrong
-  order.** `PSHS`, `PULS`, `PSHU`, `PULU`, `BSR`, `LBSR`, `RTS`, `RTI`, `CWAI`
-  and the `SWI` family take the right number of cycles and leave the right
-  registers, but their discarded reads and idle cycles are misplaced.
+- **Stack, call and return cycles are in the wrong
+  order.** `PSHS`, `PULS`, `PSHU`, `PULU`, `BSR`, `LBSR`, `RTS`, `RTI` and
+  `CWAI` take the right number of cycles and leave the right registers, but
+  their discarded reads and idle cycles are misplaced.
   `TSTA` and `TSTB` idle where the processor reads the next program byte.
   ([emu198x#130](https://github.com/emu198x/emu198x/issues/130))
 
